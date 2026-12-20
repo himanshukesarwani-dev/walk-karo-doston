@@ -162,17 +162,29 @@ class ImuMotionAnalyzer {
     }
 
     fun isImuCadenceWalking(nowTsMs: Long): Boolean {
-        if (peakTimestampsMs.size < 5) return false
-        val recentPeaks = peakTimestampsMs.filter { nowTsMs - it in 0L..6_000L }
-        if (recentPeaks.size < 5) return false
-        val intervals = (1 until recentPeaks.size).map { idx ->
-            (recentPeaks[idx] - recentPeaks[idx - 1]).toDouble()
-        }.filter { it in 280.0..1_250.0 }
-        if (intervals.size < 4) return false
-        val mean = intervals.average()
-        val variance = intervals.sumOf { val d = it - mean; d * d } / intervals.size
-        val cv = sqrt(variance) / mean
-        return cv <= 0.34 && !isVibrationOrShakeChatter(nowTsMs)
+        if (peakTimestampsMs.size >= 5) {
+            val recentPeaks = peakTimestampsMs.filter { nowTsMs - it in 0L..6_000L }
+            if (recentPeaks.size >= 5) {
+                val intervals = (1 until recentPeaks.size).map { idx ->
+                    (recentPeaks[idx] - recentPeaks[idx - 1]).toDouble()
+                }.filter { it in 280.0..1_250.0 }
+                if (intervals.size >= 4) {
+                    val mean = intervals.average()
+                    val variance = intervals.sumOf { val d = it - mean; d * d } / intervals.size
+                    val cv = sqrt(variance) / mean
+                    if (cv <= 0.34 && !isVibrationOrShakeChatter(nowTsMs)) return true
+                }
+            }
+        }
+        // Fallback when smoothMag stays dynamically elevated between pocket strides without dipping < 0.50:
+        if (!hasDenseRecentWindow(nowTsMs, minSpanMs = 1_400L)) return false
+        if (isPhysicallyStill(nowTsMs) || isVibrationOrShakeChatter(nowTsMs)) return false
+        val recent = window.filter { nowTsMs - it.tsMs <= 1_800L }
+        if (recent.size < 16) return false
+        val mean = recent.sumOf { it.smoothMag.toDouble() } / recent.size
+        val stdDev = sqrt(recent.sumOf { val d = it.smoothMag - mean; d * d } / recent.size).toFloat()
+        val walkRms = sqrt(recent.sumOf { (it.smoothMag * it.smoothMag).toDouble() } / recent.size).toFloat()
+        return walkRms in 0.70f..4.5f && stdDev >= 0.40f
     }
 
     fun resetBurstCounter() {
@@ -608,11 +620,11 @@ class HumanStepFilter {
         private const val GAIT_RESET_GAP_MS = 1_850L
         private const val VERIFIED_GRACE_MS = 4_000L
         private const val POST_STOP_TAIL_LOCK_MS = 1_000L
-        private const val PENDING_EXPIRY_MS = 4_500L
+        private const val PENDING_EXPIRY_MS = 8_500L
         private const val MIN_CONFIRM_INTERVALS = 3 // 4 rhythmic steps (~1.8s) locks fast while blocking 1-3 bump shakes
         private const val MIN_FALLBACK_CONFIRM_STEPS = 5
         private const val MIN_IMU_FALLBACK_BATCH = 4
-        private const val HARDWARE_WAKE_BATCH_MIN_STEPS = 12
+        private const val HARDWARE_WAKE_BATCH_MIN_STEPS = 8
         private const val MAX_PLAUSIBLE_WAKE_BATCH_STEPS = 5_000
         private const val STILLNESS_WAKE_COOLDOWN_MS = 15 * 60_000L
         private const val MAX_IMU_WALL_STALENESS_MS = 2_500L

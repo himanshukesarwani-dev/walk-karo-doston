@@ -1248,4 +1248,38 @@ class TrackingAccuracyTest {
         assertEquals(1, merged.effectiveBreaks.size)
         assertEquals(18 * 60_000L, merged.effectiveBreaks.first().durationMs)
     }
+
+    @Test
+    fun backgroundRecoveryAccumulatesSubThresholdStepsWithoutErasingThem() {
+        // Two small 8-step walks between WorkManager checks accumulate to 16 >= 15 and commit together
+        val (c1, rem1) = StepRepository.accumulateBackgroundRecoverySteps(currentPending = 0, addedDelta = 8)
+        assertEquals(0, c1)
+        assertEquals(8, rem1)
+
+        val (c2, rem2) = StepRepository.accumulateBackgroundRecoverySteps(currentPending = rem1, addedDelta = 8)
+        assertEquals(16, c2)
+        assertEquals(0, rem2)
+    }
+
+    @Test
+    fun slowerSixSecondHardwareBatchesStillCommitWhenWalking() {
+        val filter = HumanStepFilter()
+        var wallMs = 1_798_300_000_000L
+        var committed = 0
+
+        // Simulate hardware STEP_COUNTER delivering +5 steps at t=0s and +5 at t=6s
+        // while STEP_DETECTOR runs throttled/absent and live IMU shows real walking oscillation
+        committed += filter.filterCounterDelta(5, wallMs, hasStepDetector = true)
+        assertEquals(0, committed)
+
+        var uptimeMs = 500_000L
+        for (i in 0 until 240) { // 6s at 40Hz walking motion
+            uptimeMs += 25L
+            wallMs += 25L
+            val wave = (2.1 * sin((i % 20) / 20.0 * Math.PI)).toFloat()
+            filter.onImuSample(0.1f, wave, 0.1f, isLinear = true, sensorTimestampMs = uptimeMs, nowMs = wallMs)
+        }
+        committed += filter.filterCounterDelta(5, wallMs, hasStepDetector = true)
+        assertEquals(10, committed)
+    }
 }

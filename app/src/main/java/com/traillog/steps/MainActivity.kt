@@ -226,6 +226,7 @@ private fun TrailLogRoot(
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showTrackingHealthSheet by remember { mutableStateOf(false) }
     var showGoalSheet by remember { mutableStateOf(false) }
+    var showBackgroundLocationGuide by remember { mutableStateOf(false) }
     var autoTriggeredInstallDigest by remember { mutableStateOf<String?>(null) }
     var showCreateGroupSheet by remember { mutableStateOf(false) }
     var showJoinGroupSheet by remember { mutableStateOf(false) }
@@ -244,8 +245,17 @@ private fun TrailLogRoot(
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
+    ) { results ->
         viewModel.syncPermissionsAndService()
+        val hasLocationNow = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            results[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            viewModel.readiness.value.hasFineLocation
+        if (hasLocationNow &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            !viewModel.readiness.value.hasBackgroundLocation
+        ) {
+            showBackgroundLocationGuide = true
+        }
     }
 
     val backgroundLocationLauncher = rememberLauncherForActivityResult(
@@ -253,6 +263,9 @@ private fun TrailLogRoot(
     ) { granted ->
         viewModel.syncPermissionsAndService()
         if (!granted) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Open Permissions -> Location -> Allow all the time")
+            }
             val settingsIntent = Intent(
                 Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                 Uri.fromParts("package", context.packageName, null)
@@ -890,6 +903,36 @@ private fun TrailLogRoot(
             onRequestBackgroundLocation = requestBackgroundLocation,
             onRequestUnrestrictedBattery = requestUnrestrictedBattery,
             onOpenOemAutostart = { openOemBackgroundSettings(context) }
+        )
+    }
+
+    if (showBackgroundLocationGuide) {
+        AlertDialog(
+            onDismissRequest = { showBackgroundLocationGuide = false },
+            containerColor = TrailPalette.StoneElevated,
+            titleContentColor = TrailPalette.InkPrimary,
+            textContentColor = TrailPalette.InkSecondary,
+            title = { Text("Enable Pocket Walk Maps") },
+            text = {
+                Text(
+                    "Choose 'Allow all the time' on the next screen so your phone draws outdoor maps even while locked in your pocket."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showBackgroundLocationGuide = false
+                        requestBackgroundLocation()
+                    }
+                ) {
+                    Text("Allow All the Time", color = TrailPalette.FitBlue)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBackgroundLocationGuide = false }) {
+                    Text("Later", color = TrailPalette.InkSecondary)
+                }
+            }
         )
     }
 

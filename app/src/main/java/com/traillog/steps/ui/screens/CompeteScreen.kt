@@ -605,6 +605,29 @@ fun CompeteScreen(
                                 }
                             }
                         }
+
+                        if (period == LeaderboardPeriod.TODAY &&
+                            pageRows.isNotEmpty() &&
+                            pageRows.none { it.routeCount > 0 || it.isLiveWalking }
+                        ) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = TrailPalette.PuttyGround,
+                                border = BorderStroke(1.dp, TrailPalette.RuleLine),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onSelectPeriod(LeaderboardPeriod.WEEK) }
+                            ) {
+                                Text(
+                                    text = "No maps recorded today yet. Tap to view This Week maps",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TrailPalette.FitBlue,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                )
+                            }
+                        }
                     }
                     Spacer(modifier = Modifier.height(12.dp))
                 }

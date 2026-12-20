@@ -87,6 +87,7 @@ class StepRepository private constructor(context: Context) {
             if (db.getEntry(today) == null) {
                 db.incrementStepsForDate(today, 0)
                 _entries.value = db.getAllEntries()
+                prefs.edit().putInt(KEY_PENDING_BG_STEPS, 0).apply()
                 created = true
             }
         }
@@ -176,6 +177,9 @@ class StepRepository private constructor(context: Context) {
             if (db.getEntry(today) == null) {
                 db.incrementStepsForDate(today, 0)
                 _entries.value = db.getAllEntries()
+                prefs.edit().putInt(KEY_PENDING_BG_STEPS, 0).apply()
+            } else if (lastDate != null && lastDate != today) {
+                prefs.edit().putInt(KEY_PENDING_BG_STEPS, 0).apply()
             }
 
             return when {
@@ -201,14 +205,21 @@ class StepRepository private constructor(context: Context) {
 
     /**
      * Reconciles a hardware counter snapshot when WorkManager runs in the background.
-     * Drops sub-walk ambient bumps (< 25 steps) if the live foreground service was absent so
-     * unfiltered desk/pocket chatter never leaks into daily totals every 15 minutes.
+     * Accumulates sub-threshold steps across checks so casual indoor movement is never
+     * erased permanently when the foreground service was killed by OEM battery savers.
      */
     fun reconcileBackgroundHardwareReading(totalStepsSinceBoot: Float): Int {
         val addedDelta = consumeRawHardwareDelta(totalStepsSinceBoot)
-        if (addedDelta in BACKGROUND_RECOVERY_MIN_STEPS..MAX_BACKGROUND_RECOVERY_STEPS) {
-            commitVerifiedSteps(addedDelta)
-            return addedDelta
+        if (addedDelta <= 0) return 0
+        val currentPending = prefs.getInt(KEY_PENDING_BG_STEPS, 0)
+        val (toCommit, remainingPending) = accumulateBackgroundRecoverySteps(
+            currentPending = currentPending,
+            addedDelta = addedDelta
+        )
+        prefs.edit().putInt(KEY_PENDING_BG_STEPS, remainingPending).apply()
+        if (toCommit > 0) {
+            commitVerifiedSteps(toCommit)
+            return toCommit
         }
         return 0
     }
@@ -398,6 +409,7 @@ class StepRepository private constructor(context: Context) {
 
     fun resetTodaySteps() {
         val today = LocalDate.now().toString()
+        prefs.edit().putInt(KEY_PENDING_BG_STEPS, 0).apply()
         synchronized(lock) {
             db.resetStepsForDate(today)
             _entries.value = db.getAllEntries()
@@ -668,6 +680,7 @@ class StepRepository private constructor(context: Context) {
         private const val KEY_ATHLETE_NAME = "athlete_name"
         private const val KEY_DEVICE_ID = "device_uuid"
         private const val KEY_LAST_CLOUD_SYNC_FP = "last_cloud_sync_fingerprint"
+        private const val KEY_PENDING_BG_STEPS = "pending_bg_recovery_steps"
         private const val DEFAULT_SUPABASE_URL = "https://jhtuuulbehpvazrdelsf.supabase.co"
         private const val DEFAULT_SUPABASE_ANON_KEY =
             "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpodHV1dWxiZWhwdmF6cmRlbHNmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcwNTY0OTMsImV4cCI6MjExMjYzMjQ5M30.zimZwzcYrpql0HAzXC-yl-9XxW7d1QtBOe0otxsPl1g"
@@ -680,8 +693,21 @@ class StepRepository private constructor(context: Context) {
         private const val MAX_PLAUSIBLE_POST_BOOT_UNCOUNTED_STEPS = 4_000
         private const val SMALL_COUNTER_JITTER_ALLOWANCE = 50
         private const val MAX_HUMAN_DELTA_RATE_PER_SEC = 4.5
-        private const val BACKGROUND_RECOVERY_MIN_STEPS = 25
+        private const val BACKGROUND_RECOVERY_MIN_STEPS = 15
         private const val MAX_BACKGROUND_RECOVERY_STEPS = 6_000
+
+        internal fun accumulateBackgroundRecoverySteps(
+            currentPending: Int,
+            addedDelta: Int
+        ): Pair<Int, Int> {
+            if (addedDelta <= 0) return 0 to currentPending.coerceAtLeast(0)
+            val total = (currentPending.coerceAtLeast(0) + addedDelta).coerceAtMost(MAX_BACKGROUND_RECOVERY_STEPS)
+            return if (total >= BACKGROUND_RECOVERY_MIN_STEPS) {
+                total to 0
+            } else {
+                0 to total
+            }
+        }
 
         internal fun computeHardwareStepDelta(
             totalStepsSinceBoot: Float,

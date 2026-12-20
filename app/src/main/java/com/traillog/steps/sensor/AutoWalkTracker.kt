@@ -282,9 +282,18 @@ class AutoWalkTracker(
         onStateUpdated()
     }
 
+    @SuppressLint("MissingPermission")
     private fun seedStartAnchorIfFresh(nowMs: Long) {
-        val anchor = prewarmAnchorLocation ?: return
-        if (nowMs - prewarmAnchorTimeMs > 25_000L) {
+        var anchor = prewarmAnchorLocation
+        var captureMs = prewarmAnchorTimeMs
+        if (anchor == null && hasLocationPermission()) {
+            anchor = runCatching {
+                locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+            }.getOrNull()
+            captureMs = anchor?.time ?: 0L
+        }
+        if (anchor == null) return
+        if (nowMs - captureMs > 25_000L) {
             prewarmAnchorLocation = null
             return
         }
@@ -292,6 +301,7 @@ class AutoWalkTracker(
         if (ts < walkStartTimeMs - 15_000L) return
         val accuracy = if (anchor.hasAccuracy()) anchor.accuracy else MAX_ACCURACY_M
         if (accuracy > MAX_ACCURACY_M) return
+        if (anchor.hasSpeed() && anchor.speed >= RIDING_SUSPECT_SPEED_MPS) return
         if (!checkedParkResume && walkPoints.isEmpty()) {
             checkedParkResume = true
             tryResumeSameParkWalk(anchor.latitude, anchor.longitude)
@@ -590,7 +600,7 @@ class AutoWalkTracker(
         private const val GPS_MIN_INTERVAL_MS = 3_000L
         private const val GPS_MAX_BATCH_DELAY_MS = 6_000L
         private const val GPS_MIN_DISTANCE_M = 4f
-        private const val MAX_ACCURACY_M = 18f
+        private const val MAX_ACCURACY_M = 28f
         private const val OPEN_SKY_POINT_ACCURACY_M = 9f
         private const val OPEN_SKY_MAX_MEDIAN_ACCURACY_M = 8.0f
         private const val MIN_POINT_SPACING_M = 8.0
@@ -599,10 +609,10 @@ class AutoWalkTracker(
         private const val RIDING_SUSPECT_SPEED_MPS = 2.5 // ~9.0 km/h unless high running cadence
         private const val INSTANT_VEHICLE_SPEED_MPS = 4.2 // ~15.1 km/h immediate vehicle cutoff
         private const val MIN_RUNNING_CADENCE_SPS = 1.2
-        private const val MIN_SAVE_STEPS = 120
-        private const val MIN_SAVE_POINTS = 6
-        private const val MIN_SAVE_DISTANCE_M = 150.0
-        private const val MIN_DISPLACEMENT_M = 55.0
+        private const val MIN_SAVE_STEPS = 90
+        private const val MIN_SAVE_POINTS = 5
+        private const val MIN_SAVE_DISTANCE_M = 100.0
+        private const val MIN_DISPLACEMENT_M = 45.0
         private const val MIN_METERS_PER_STEP = 0.25
         private const val MAX_METERS_PER_STEP = 1.35
         private const val COMPACT_SAVE_STEPS = 250

@@ -120,9 +120,9 @@ fun TodayScreen(
             trackingStatus == TrackingStatus.ACTIVE && (!readiness.hasFineLocation || !readiness.hasNotifications) ->
                 "Enable Precise Location for Maps" to onRequestCorePermissions
             trackingStatus == TrackingStatus.ACTIVE && !readiness.hasBackgroundLocation ->
-                "Allow Background Location \"All the time\"" to onRequestBackgroundLocation
+                "Allow Map Tracking in Pocket (All the time)" to onRequestBackgroundLocation
             trackingStatus == TrackingStatus.ACTIVE && !readiness.isBatteryUnrestricted ->
-                "Turn Off Battery Restrictions" to onRequestUnrestrictedBattery
+                "Keep Counting When Closed (Battery Unrestricted)" to onRequestUnrestrictedBattery
             else -> null
         }
 
@@ -373,8 +373,13 @@ fun TodayScreen(
                 color = TrailPalette.StoneSurface,
                 modifier = Modifier.fillMaxWidth()
             ) {
+                val emptyText = if (!readiness.hasFineLocation || !readiness.hasBackgroundLocation) {
+                    "Turn on Location 'All the time' using the button above so outdoor walks automatically draw maps even in your pocket."
+                } else {
+                    "No outdoor walks recorded yet today. Carry your phone on a walk and your route appears here automatically."
+                }
                 Text(
-                    text = "No outdoor walks recorded yet today. Carry your phone on a walk and your route appears here automatically.",
+                    text = emptyText,
                     style = MaterialTheme.typography.bodyMedium,
                     color = TrailPalette.InkSecondary,
                     modifier = Modifier.padding(18.dp)
