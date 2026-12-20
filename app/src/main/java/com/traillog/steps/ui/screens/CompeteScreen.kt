@@ -70,6 +70,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.traillog.steps.data.CloudConfig
 import com.traillog.steps.data.LeaderboardEntry
 import com.traillog.steps.data.SocialGroup
@@ -106,13 +109,25 @@ fun CompeteScreen(
     isVisible: Boolean = true,
     modifier: Modifier = Modifier
 ) {
-    DisposableEffect(isVisible) {
-        if (isVisible) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(isVisible, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> if (isVisible) onStartPolling()
+                Lifecycle.Event.ON_STOP -> onStopPolling()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (isVisible && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             onStartPolling()
         } else {
             onStopPolling()
         }
-        onDispose { onStopPolling() }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            onStopPolling()
+        }
     }
 
     val nf = NumberFormat.getIntegerInstance()

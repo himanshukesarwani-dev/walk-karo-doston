@@ -325,7 +325,7 @@ class AppUpdateManager(context: Context) {
         private const val KEY_TRIGGERED_AT_MS = "last_triggered_update_at_ms"
         private const val KEY_NOTIFIED_UPDATE_KEY = "last_notified_update_key"
         const val EXTRA_INSTALL_READY_UPDATE = "apply_ready_update"
-        private const val AUTO_CHECK_INTERVAL_MS = 15 * 60 * 1000L
+        private const val AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
         private const val LATEST_RELEASE_API =
             "https://api.github.com/repos/himanshukesarwani-dev/walk-karo-doston/releases/latest"
         private const val USER_AGENT = "WalkKaroDoston-Android"

@@ -526,6 +526,10 @@ class HumanStepFilter {
         return steps
     }
 
+    fun recentStepCount(windowMs: Long = 4_500L, nowMs: Long = System.currentTimeMillis()): Int {
+        return recentWallTimestampsMs.count { nowMs - it in 0..windowMs }
+    }
+
     fun recentStepsPerSecond(nowMs: Long = System.currentTimeMillis(), windowMs: Long = 10_000L): Double {
         val count = recentWallTimestampsMs.count { nowMs - it in 0..windowMs }
         return count / (windowMs / 1000.0)

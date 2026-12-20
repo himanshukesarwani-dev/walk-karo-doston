@@ -89,14 +89,17 @@ class StepSnapshotWorker(
         maybePreloadAppUpdateInBackground()
 
         val cloudConfig = repository.cloudConfig.value
-        if (cloudConfig.isConfigured) {
+        if (cloudConfig.isConfigured && repository.shouldBackgroundCloudSync()) {
+            val fingerprint = repository.currentCloudSyncFingerprint()
             runCatching {
                 com.traillog.steps.data.SupabaseSyncClient().syncDailyTotals(
                     config = cloudConfig,
                     entries = repository.entries.value,
                     walks = repository.walks.value,
                     liveWalk = repository.liveWalk.value
-                )
+                ).onSuccess {
+                    repository.markCloudSynced(fingerprint)
+                }
             }
         }
         return Result.success()
@@ -251,12 +254,12 @@ class StepSnapshotWorker(
 
         fun schedule(context: Context) {
             val request = PeriodicWorkRequestBuilder<StepSnapshotWorker>(
-                15,
+                60,
                 TimeUnit.MINUTES
             ).build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 request
             )
         }

@@ -266,7 +266,26 @@ class StepRepository private constructor(context: Context) {
             todayWalks = todayWalks,
             liveWalk = liveSnapshot,
             syncRoutes = syncRoutes
-        )
+        ).onSuccess {
+            markCloudSynced()
+        }
+    }
+
+    fun currentCloudSyncFingerprint(): String {
+        val entriesSig = _entries.value.take(30).joinToString(";") { "${it.date}:${it.steps}" }
+        val walksSig = _walks.value.take(20).joinToString(";") { "${it.id}:${it.steps}:${it.points.size}" }
+        val live = _liveWalk.value
+        val liveSig = "${live.isRecording}:${live.steps}:${live.points.size}"
+        return "${_cloudConfig.value.athleteName}|$entriesSig|$walksSig|$liveSig"
+    }
+
+    fun shouldBackgroundCloudSync(): Boolean {
+        if (!_cloudConfig.value.isConfigured) return false
+        return prefs.getString(KEY_LAST_CLOUD_SYNC_FP, "") != currentCloudSyncFingerprint()
+    }
+
+    fun markCloudSynced(fingerprint: String = currentCloudSyncFingerprint()) {
+        prefs.edit().putString(KEY_LAST_CLOUD_SYNC_FP, fingerprint).apply()
     }
 
     fun updateLiveWalk(snapshot: LiveWalkSnapshot) {
@@ -593,6 +612,7 @@ class StepRepository private constructor(context: Context) {
         private const val KEY_SUPABASE_KEY = "supabase_anon_key"
         private const val KEY_ATHLETE_NAME = "athlete_name"
         private const val KEY_DEVICE_ID = "device_uuid"
+        private const val KEY_LAST_CLOUD_SYNC_FP = "last_cloud_sync_fingerprint"
         private const val DEFAULT_SUPABASE_URL = "https://jhtuuulbehpvazrdelsf.supabase.co"
         private const val DEFAULT_SUPABASE_ANON_KEY =
             "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpodHV1dWxiZWhwdmF6cmRlbHNmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcwNTY0OTMsImV4cCI6MjExMjYzMjQ5M30.zimZwzcYrpql0HAzXC-yl-9XxW7d1QtBOe0otxsPl1g"

@@ -378,6 +378,7 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
         if (realtimePollingJob?.isActive == true) return
         realtimePollingJob = viewModelScope.launch {
             var pollTick = 0
+            var lastPushedSig = ""
             while (isActive) {
                 val cfg = repository.cloudConfig.value
                 val group = _selectedGroup.value
@@ -388,16 +389,21 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
                     val live = repository.liveWalk.value
                     val todayMeters = todayWalks.sumOf { it.distanceMeters } +
                         if (live.isRecording && live.resumingWalkId <= 0L) live.distanceMeters else 0.0
-                    syncClient.syncTodayRealtime(
-                        config = cfg,
-                        todayDate = today,
-                        todaySteps = todaySteps,
-                        todayMappedMeters = todayMeters,
-                        todayWalks = todayWalks,
-                        liveWalk = live,
-                        syncRoutes = (pollTick % 2 == 0)
-                    )
-                    if (pollTick % 4 == 0) {
+                    val currentSig = "$today|$todaySteps|${todayMeters.toInt()}|${todayWalks.size}|${live.isRecording}|${live.points.size}"
+                    if (currentSig != lastPushedSig || pollTick == 0) {
+                        syncClient.syncTodayRealtime(
+                            config = cfg,
+                            todayDate = today,
+                            todaySteps = todaySteps,
+                            todayMappedMeters = todayMeters,
+                            todayWalks = todayWalks,
+                            liveWalk = live,
+                            syncRoutes = (pollTick % 2 == 0)
+                        ).onSuccess {
+                            lastPushedSig = currentSig
+                        }
+                    }
+                    if (pollTick % 6 == 0) {
                         syncClient.fetchMyGroups(cfg).onSuccess { list ->
                             _groups.value = list
                         }
@@ -419,7 +425,7 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 pollTick++
-                delay(3_000L)
+                delay(10_000L)
             }
         }
     }

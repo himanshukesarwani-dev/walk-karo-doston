@@ -64,6 +64,9 @@ class StepCounterService : Service(), SensorEventListener {
     private var detectorFlushCounter = 0
     private var lastVehicleProbeMs = 0L
     private var lastProbeWakeLockMs = 0L
+    private var lastNotificationSteps = -1
+    private var lastNotificationAtMs = 0L
+    private var lastNotificationStatusSig = ""
     private var probeWakeLock: PowerManager.WakeLock? = null
     private var lastServiceDate = LocalDate.now().toString()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -84,10 +87,9 @@ class StepCounterService : Service(), SensorEventListener {
     private val significantMotionListener = object : TriggerEventListener() {
         override fun onTrigger(event: TriggerEvent?) {
             stepFilter.onSignificantMotion()
-            acquireProbeWakeLock(22_000L)
+            acquireProbeWakeLock(4_500L)
             registerStepSensors()
             flushHardwareStepCounter()
-            walkTracker.prewarmStartAnchor()
             armSignificantMotion()
         }
     }
@@ -114,12 +116,17 @@ class StepCounterService : Service(), SensorEventListener {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        // Prefer wake-up sensor variants so pocket/screen-off steps wake the SoC immediately instead
-        // of sitting inside the non-wake-up hardware FIFO for 2-4 minutes.
-        stepCounterSensor = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER, true)
-            ?: sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
+        // Only use wake-up TYPE_STEP_DETECTOR when available; keep TYPE_STEP_COUNTER non-wake-up
+        // to avoid waking the CPU on isolated desk/pocket shifts.
         stepDetectorSensor = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR, true)
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
+        stepCounterSensor = if (stepDetectorSensor == null) {
+            sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER, true)
+                ?: sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
+        } else {
+            sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
+                ?: sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER, true)
+        }
         linearAccelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
         accelerometerSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         significantMotionSensor = sensorManager.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)
@@ -191,11 +198,10 @@ class StepCounterService : Service(), SensorEventListener {
                 return START_NOT_STICKY
             }
             ACTION_WALK_ENTER -> {
-                acquireProbeWakeLock(22_000L)
+                acquireProbeWakeLock(6_000L)
                 registerStepSensors()
                 startActivityUpdates()
                 flushHardwareStepCounter()
-                walkTracker.prewarmStartAnchor()
                 walkTracker.onActivityTransitionWalkStarted()
                 return START_STICKY
             }
@@ -251,8 +257,9 @@ class StepCounterService : Service(), SensorEventListener {
     private fun registerStepSensors() {
         if (sensorsRegistered) return
         var anyRegistered = false
+        val counterBatchUs = if (stepDetectorSensor != null) 1_500_000 else 0
         stepCounterSensor?.let { sensor ->
-            if (sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL, 0)) {
+            if (sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL, counterBatchUs)) {
                 anyRegistered = true
             }
         }
@@ -377,7 +384,7 @@ class StepCounterService : Service(), SensorEventListener {
         if (activityUpdatesActive || !hasActivityPermission()) return
         runCatching {
             ActivityRecognition.getClient(this)
-                .requestActivityUpdates(6_000L, activityRecognitionPendingIntent())
+                .requestActivityUpdates(12_000L, activityRecognitionPendingIntent())
                 .addOnSuccessListener { activityUpdatesActive = true }
         }
     }
@@ -452,19 +459,20 @@ class StepCounterService : Service(), SensorEventListener {
             Sensor.TYPE_STEP_DETECTOR -> {
                 val nowMs = System.currentTimeMillis()
                 val stepTimestampMs = event.timestamp / 1_000_000L
-                acquireProbeWakeLock(20_000L)
+                acquireProbeWakeLock(4_500L)
                 activateImuVerification()
-                if (!walkTracker.isWalkActive()) {
+                val gaitOk = stepFilter.onDetectorStep(stepTimestampMs, nowMs)
+                val recentStepCount = stepFilter.recentStepCount(4_500L, nowMs)
+                if (!walkTracker.isWalkActive() && recentStepCount >= 3) {
                     walkTracker.prewarmStartAnchor()
                 }
-                val gaitOk = stepFilter.onDetectorStep(stepTimestampMs, nowMs)
                 if (repository.isInVehicle(nowMs)) {
                     if (gaitOk) {
                         probeVehicleExitOnRhythmicWalk(nowMs)
                     }
                     return
                 }
-                if (stepFilter.recentStepsPerSecond(nowMs) >= 0.7) {
+                if (recentStepCount >= 3 && stepFilter.recentStepsPerSecond(nowMs) >= 0.7) {
                     startActivityUpdates()
                     probeVehicleEntryIfFastMoving(nowMs, cadenceSps = stepFilter.recentStepsPerSecond(nowMs))
                 }
@@ -484,7 +492,12 @@ class StepCounterService : Service(), SensorEventListener {
                         walkTracker.onStepDetectedPing()
                     }
                     detectorFlushCounter++
-                    if (!walkTracker.isWalkActive() || detectorFlushCounter >= 2) {
+                    val shouldFlush = if (walkTracker.isWalkActive()) {
+                        detectorFlushCounter >= 8
+                    } else {
+                        recentStepCount >= 3 || detectorFlushCounter >= 4
+                    }
+                    if (shouldFlush) {
                         detectorFlushCounter = 0
                         flushHardwareStepCounter()
                     }
@@ -688,6 +701,21 @@ class StepCounterService : Service(), SensorEventListener {
     }
 
     private fun updateNotification(todaySteps: Int) {
+        val nowMs = System.currentTimeMillis()
+        val liveWalk = repository.liveWalk.value
+        val statusSig = "${repository.isInVehicle()}|${liveWalk.isRecording}|${liveWalk.points.size}"
+        val stepDelta = kotlin.math.abs(todaySteps - lastNotificationSteps)
+        val elapsedMs = nowMs - lastNotificationAtMs
+        if (
+            statusSig == lastNotificationStatusSig &&
+            lastNotificationSteps >= 0 &&
+            (stepDelta == 0 || (stepDelta < 10 && elapsedMs < 15_000L) || elapsedMs < 4_000L)
+        ) {
+            return
+        }
+        lastNotificationSteps = todaySteps
+        lastNotificationAtMs = nowMs
+        lastNotificationStatusSig = statusSig
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIFICATION_ID, buildNotification(todaySteps))
     }

@@ -9,7 +9,6 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Handler
 import android.os.Looper
-import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
@@ -42,11 +41,8 @@ class AutoWalkTracker(
     private val fusedClient = LocationServices.getFusedLocationProviderClient(appContext)
     private val locationManager =
         appContext.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-    private val powerManager =
-        appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val handler = Handler(Looper.getMainLooper())
 
-    private var walkWakeLock: PowerManager.WakeLock? = null
     private val recentBursts = ArrayDeque<Pair<Long, Int>>()
     private var activeWalkDate: String = ""
     private var activeSessionId: Long = 0L
@@ -77,7 +73,7 @@ class AutoWalkTracker(
         val cached = runCatching {
             locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
         }.getOrNull()
-        if (cached != null && nowMs - cached.time <= 15_000L && (!cached.hasAccuracy() || cached.accuracy <= MAX_ACCURACY_M)) {
+        if (cached != null && nowMs - cached.time <= 30_000L && (!cached.hasAccuracy() || cached.accuracy <= MAX_ACCURACY_M)) {
             if (!cached.hasSpeed() || cached.speed < RIDING_SUSPECT_SPEED_MPS) {
                 prewarmAnchorLocation = cached
                 prewarmAnchorTimeMs = nowMs
@@ -211,7 +207,6 @@ class AutoWalkTracker(
     fun finishWalkIfActive() {
         if (!isRecording) return
         stopLocationUpdates()
-        releaseWakeLock()
         handler.removeCallbacks(idleChecker)
 
         val endMs = lastStepTimeMs.coerceAtLeast(walkStartTimeMs)
@@ -266,7 +261,6 @@ class AutoWalkTracker(
         walkPoints.clear()
         activeWalkBreaks.clear()
 
-        acquireWakeLock()
         seedStartAnchorIfFresh(nowMs)
         startLocationUpdates()
         handler.removeCallbacks(idleChecker)
@@ -312,6 +306,7 @@ class AutoWalkTracker(
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, GPS_INTERVAL_MS)
             .setMinUpdateIntervalMillis(GPS_MIN_INTERVAL_MS)
             .setMinUpdateDistanceMeters(GPS_MIN_DISTANCE_M)
+            .setMaxUpdateDelayMillis(GPS_MAX_BATCH_DELAY_MS)
             .setWaitForAccurateLocation(false)
             .build()
 
@@ -503,29 +498,6 @@ class AutoWalkTracker(
         }
     }
 
-    @SuppressLint("WakelockTimeout")
-    private fun acquireWakeLock() {
-        if (walkWakeLock?.isHeld == true) return
-        runCatching {
-            val wl = powerManager.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "TrailLog::ActiveWalkGps"
-            )
-            wl.setReferenceCounted(false)
-            wl.acquire(WAKE_LOCK_TIMEOUT_MS)
-            walkWakeLock = wl
-        }
-    }
-
-    private fun releaseWakeLock() {
-        runCatching {
-            if (walkWakeLock?.isHeld == true) {
-                walkWakeLock?.release()
-            }
-        }
-        walkWakeLock = null
-    }
-
     private fun tryResumeSameParkWalk(lat: Double, lng: Double) {
         val previous = repository.findLatestWalkForDate(activeWalkDate) ?: return
         if (repository.wasInVehicleAfter(previous.endTimeMs)) return
@@ -599,9 +571,10 @@ class AutoWalkTracker(
         private const val IDLE_CHECK_INTERVAL_MS = 10_000L
         private const val MAX_STEP_GAP_FOR_POINT_MS = 20_000L
         private const val STALE_PREWALK_TOLERANCE_MS = 5_000L
-        private const val GPS_INTERVAL_MS = 2_000L
-        private const val GPS_MIN_INTERVAL_MS = 1_500L
-        private const val GPS_MIN_DISTANCE_M = 3f
+        private const val GPS_INTERVAL_MS = 4_000L
+        private const val GPS_MIN_INTERVAL_MS = 3_000L
+        private const val GPS_MAX_BATCH_DELAY_MS = 6_000L
+        private const val GPS_MIN_DISTANCE_M = 4f
         private const val MAX_ACCURACY_M = 18f
         private const val OPEN_SKY_POINT_ACCURACY_M = 9f
         private const val OPEN_SKY_MAX_MEDIAN_ACCURACY_M = 8.0f
@@ -626,7 +599,6 @@ class AutoWalkTracker(
         private const val MIN_RECORDED_BREAK_MS = 60_000L
         private const val MAX_PARK_BOUNDARY_DIST_M = 200.0
         private const val MAX_BREAK_RESUME_DRIFT_M = 350.0
-        private const val WAKE_LOCK_TIMEOUT_MS = 3 * 60 * 60 * 1000L
 
         internal fun mergeResumedWalkBreaks(
             previous: WalkSession,
