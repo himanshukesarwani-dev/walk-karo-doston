@@ -1097,4 +1097,101 @@ class TrackingAccuracyTest {
         assertFalse(AppUpdateManager.shouldNotifyUpdateReady(hasPermission = false, lastNotifiedKey = "", updateKey = "def456"))
         assertFalse(AppUpdateManager.shouldNotifyUpdateReady(hasPermission = true, lastNotifiedKey = "", updateKey = ""))
     }
+
+    @Test
+    fun stationarySleepingPhoneWithPhantomDetectorAndBiasedLinearAccelAddsZeroSteps() {
+        val filter = HumanStepFilter()
+        var uptimeMs = 900_000L
+        var wallMs = 1_798_100_000_000L
+        var committed = 0
+
+        // Biased TYPE_LINEAR_ACCELERATION sitting motionless on a bedside table (+0.85 m/s^2 offset)
+        for (tick in 0 until 80) {
+            uptimeMs += 25L
+            wallMs += 25L
+            val jitter = if (tick % 2 == 0) 0.02f else -0.02f
+            filter.onImuSample(0.85f + jitter, -0.45f, 0.35f, isLinear = true, sensorTimestampMs = uptimeMs, nowMs = wallMs)
+        }
+        assertTrue(filter.isPhysicallyStill())
+
+        // Buggy sensor chip emits periodic STEP_DETECTOR pulses every 520ms + STEP_COUNTER deltas while sleeping
+        for (pulse in 0 until 20) {
+            for (tick in 0 until 20) {
+                uptimeMs += 25L
+                wallMs += 25L
+                val jitter = if (tick % 2 == 0) 0.02f else -0.02f
+                filter.onImuSample(0.85f + jitter, -0.45f, 0.35f, isLinear = true, sensorTimestampMs = uptimeMs, nowMs = wallMs)
+            }
+            filter.onDetectorStep(uptimeMs, wallMs)
+            committed += filter.filterCounterDelta(2, wallMs, hasStepDetector = true)
+        }
+        assertEquals(0, committed)
+    }
+
+    @Test
+    fun stationaryPhoneWakeBatchAfterStillnessIsBlockedUntilSignificantMotion() {
+        val filter = HumanStepFilter()
+        var uptimeMs = 950_000L
+        var wallMs = 1_798_200_000_000L
+        var committed = 0
+
+        // Phone goes still on table -> stillness lock confirmed
+        for (tick in 0 until 56) {
+            uptimeMs += 25L
+            wallMs += 25L
+            filter.onImuSample(0.02f, 0.03f, -0.02f, isLinear = true, sensorTimestampMs = uptimeMs, nowMs = wallMs)
+        }
+        assertTrue(filter.isPhysicallyStill())
+        filter.markStillnessConfirmed(wallMs)
+
+        // Repeated phantom hardware wake batches (+25) over next 3 minutes stay blocked
+        repeat(10) {
+            wallMs += 15_000L
+            committed += filter.filterCounterDelta(25, wallMs, hasStepDetector = true)
+        }
+        assertEquals(0, committed)
+
+        // User picks phone up (SignificantMotion) and actually walks -> resumes counting cleanly
+        filter.onSignificantMotion()
+        committed += filter.filterCounterDelta(18, wallMs + 20_000L, hasStepDetector = true)
+        assertEquals(18, committed)
+    }
+
+    @Test
+    fun retainedLargeHardwareCounterAcrossRebootOrJitterDoesNotDumpGhostSteps() {
+        val bootMs = 1_700_000_000_000L
+        // 1. Soft framework/boot drift where hardware sensor hub kept 110,144 multi-week steps
+        assertEquals(
+            0,
+            StepRepository.computeHardwareStepDelta(
+                totalStepsSinceBoot = 110_144f,
+                lastRecordedSensor = 110_144f,
+                currentBootEpochMs = bootMs + 500_000L,
+                savedBootEpochMs = bootMs,
+                rebootDetectedOverride = true
+            )
+        )
+        // 2. Tiny 1-step OEM sensor HAL backward fluctuation never re-adds 55,071 steps
+        assertEquals(
+            0,
+            StepRepository.computeHardwareStepDelta(
+                totalStepsSinceBoot = 55_071f,
+                lastRecordedSensor = 55_072f,
+                currentBootEpochMs = bootMs,
+                savedBootEpochMs = bootMs
+            )
+        )
+        // 3. Impossible 500-step burst in 2 seconds is rejected by human rate guard
+        assertEquals(
+            0,
+            StepRepository.computeHardwareStepDelta(
+                totalStepsSinceBoot = 1_500f,
+                lastRecordedSensor = 1_000f,
+                currentBootEpochMs = bootMs,
+                savedBootEpochMs = bootMs,
+                rebootDetectedOverride = false,
+                elapsedSinceLastReadingMs = 2_000L
+            )
+        )
+    }
 }

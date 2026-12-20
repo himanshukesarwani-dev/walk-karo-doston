@@ -133,10 +133,18 @@ class ImuMotionAnalyzer {
         if (recent.size < 12) return false
         val walkRms = sqrt(recent.sumOf { (it.smoothMag * it.smoothMag).toDouble() } / recent.size).toFloat()
         val maxPeak = recent.maxOf { it.smoothMag }
+        val minVal = recent.minOf { it.smoothMag }
+        val meanMag = recent.sumOf { it.smoothMag.toDouble() } / recent.size
+        val stdDev = sqrt(recent.sumOf { val d = it.smoothMag - meanMag; d * d } / recent.size).toFloat()
+        val swing = maxPeak - minVal
         val timeSincePeak = if (lastPeakTsMs > 0L) nowTsMs - lastPeakTsMs else Long.MAX_VALUE
-        return walkRms < STILL_WALK_RMS_MPS2 &&
+        val lowZeroReferenced = walkRms < STILL_WALK_RMS_MPS2 &&
             maxPeak < IMU_PEAK_HIGH_MPS2 &&
             timeSincePeak >= STILLNESS_WINDOW_MS
+        // Handles phones whose virtual TYPE_LINEAR_ACCELERATION has a static calibration offset
+        // while sitting completely motionless on a table or bed.
+        val flatConstantBias = stdDev < STILL_FLAT_STDDEV_MPS2 && swing < STILL_FLAT_SWING_MPS2
+        return lowZeroReferenced || flatConstantBias
     }
 
     fun isVibrationOrShakeChatter(nowTsMs: Long): Boolean {
@@ -193,6 +201,8 @@ class ImuMotionAnalyzer {
         private const val STILLNESS_WINDOW_MS = 1_150L
         private const val CHATTER_WINDOW_MS = 1_800L
         private const val STILL_WALK_RMS_MPS2 = 0.55f
+        private const val STILL_FLAT_STDDEV_MPS2 = 0.14f
+        private const val STILL_FLAT_SWING_MPS2 = 0.45f
         private const val IMU_PEAK_HIGH_MPS2 = 0.85f
         private const val IMU_PEAK_LOW_MPS2 = 0.50f
         private const val MIN_IMU_PEAK_GAP_MS = 280L
@@ -214,12 +224,14 @@ class HumanStepFilter {
 
     private var lastDetectorStepMs: Long = 0L
     private var lastImuSensorTsMs: Long = 0L
+    private var lastImuWallMs: Long = 0L
     private var pendingCounterSteps: Int = 0
     private var pendingStartMs: Long = 0L
     private var lastVerifiedStepMs: Long = 0L
     private var gaitVerified: Boolean = false
     private var streakStartWallMs: Long = 0L
     private var committedInStreak: Int = 0
+    private var stillnessConfirmedAtMs: Long = 0L
 
     fun onImuSample(
         ax: Float,
@@ -230,6 +242,7 @@ class HumanStepFilter {
         nowMs: Long = System.currentTimeMillis()
     ) {
         lastImuSensorTsMs = sensorTimestampMs
+        lastImuWallMs = nowMs
         imuAnalyzer.onSample(ax, ay, az, isLinear, sensorTimestampMs)
 
         if (imuAnalyzer.isVibrationOrShakeChatter(sensorTimestampMs)) {
@@ -238,16 +251,44 @@ class HumanStepFilter {
         }
 
         if (imuAnalyzer.isPhysicallyStill(sensorTimestampMs)) {
-            onMotionStopped(nowMs)
+            stillnessConfirmedAtMs = nowMs
+            discardUnverifiedAndSeal()
+            return
+        }
+
+        if (imuAnalyzer.recentImuPeakCount(2_000L, sensorTimestampMs) >= 2 &&
+            imuAnalyzer.isImuCadenceWalking(sensorTimestampMs)
+        ) {
+            stillnessConfirmedAtMs = 0L
         }
     }
 
-    fun isMotionChatterActive(): Boolean {
-        return lastImuSensorTsMs > 0L && imuAnalyzer.isVibrationOrShakeChatter(lastImuSensorTsMs)
+    fun markStillnessConfirmed(nowMs: Long = System.currentTimeMillis()) {
+        stillnessConfirmedAtMs = nowMs
+        discardUnverifiedAndSeal()
     }
 
-    fun isPhysicallyStill(): Boolean {
-        return lastImuSensorTsMs > 0L && imuAnalyzer.isPhysicallyStill(lastImuSensorTsMs)
+    fun onSignificantMotion() {
+        stillnessConfirmedAtMs = 0L
+        imuAnalyzer.reset()
+        lastImuSensorTsMs = 0L
+        lastImuWallMs = 0L
+    }
+
+    private fun isImuFresh(nowMs: Long): Boolean {
+        return lastImuSensorTsMs > 0L &&
+            lastImuWallMs > 0L &&
+            nowMs - lastImuWallMs in 0L..MAX_IMU_WALL_STALENESS_MS
+    }
+
+    fun isGaitVerified(): Boolean = gaitVerified
+
+    fun isMotionChatterActive(nowMs: Long = lastImuWallMs): Boolean {
+        return isImuFresh(nowMs) && imuAnalyzer.isVibrationOrShakeChatter(lastImuSensorTsMs)
+    }
+
+    fun isPhysicallyStill(nowMs: Long = lastImuWallMs): Boolean {
+        return isImuFresh(nowMs) && imuAnalyzer.isPhysicallyStill(lastImuSensorTsMs)
     }
 
     fun onMotionStopped(nowMs: Long = System.currentTimeMillis()) {
@@ -296,13 +337,21 @@ class HumanStepFilter {
             recentWallTimestampsMs.removeFirst()
         }
 
-        val imuChatter = lastImuSensorTsMs > 0L && imuAnalyzer.isVibrationOrShakeChatter(lastImuSensorTsMs)
+        val imuFresh = isImuFresh(nowMs)
+        val imuChatter = imuFresh && imuAnalyzer.isVibrationOrShakeChatter(lastImuSensorTsMs)
         if (imuChatter) {
             discardUnverifiedAndSeal()
             return false
         }
 
+        if (imuFresh && imuAnalyzer.isPhysicallyStill(lastImuSensorTsMs)) {
+            stillnessConfirmedAtMs = nowMs
+            discardUnverifiedAndSeal()
+            return false
+        }
+
         if (isCadenceRegular()) {
+            stillnessConfirmedAtMs = 0L
             if (!gaitVerified) {
                 streakStartWallMs = nowMs
                 committedInStreak = 0
@@ -320,7 +369,7 @@ class HumanStepFilter {
     /**
      * Evaluates a delta from `Sensor.TYPE_STEP_COUNTER`.
      * Prevents pre-walk desk/pocket pickups from leaking into future walks, drops bike/shake chatter,
-     * and caps single-burst hardware quantization inflation.
+     * drops stationary hardware hallucinations, and caps single-burst hardware quantization inflation.
      */
     fun filterCounterDelta(
         rawDelta: Int,
@@ -332,15 +381,16 @@ class HumanStepFilter {
             return 0
         }
 
-        // Fast reject if live IMU sees road chatter or non-walking physical stillness
-        if (lastImuSensorTsMs > 0L) {
+        // Fast reject if live IMU sees road chatter or physical stillness
+        val imuFresh = isImuFresh(nowMs)
+        if (imuFresh) {
             if (imuAnalyzer.isVibrationOrShakeChatter(lastImuSensorTsMs)) {
                 discardUnverifiedAndSeal()
                 return 0
             }
-            if (imuAnalyzer.isPhysicallyStill(lastImuSensorTsMs) && !gaitVerified) {
-                pendingCounterSteps = 0
-                pendingStartMs = 0L
+            if (imuAnalyzer.isPhysicallyStill(lastImuSensorTsMs)) {
+                stillnessConfirmedAtMs = nowMs
+                discardUnverifiedAndSeal()
                 return 0
             }
         }
@@ -396,20 +446,23 @@ class HumanStepFilter {
             imuAnalyzer.isImuCadenceWalking(lastImuSensorTsMs) &&
             pendingCounterSteps >= MIN_IMU_FALLBACK_BATCH
         // When the phone was pocketed/screen-off, the SoC sensor hub may flush >= 12 real continuous
-        // walking steps at once without live TYPE_STEP_DETECTOR pulses. Accept it cleanly as long as
-        // live IMU is not reporting stationary desk idle or vehicle vibration chatter.
-        val hardwareCoProcessorWakeBatch = rawDelta >= HARDWARE_WAKE_BATCH_MIN_STEPS &&
-            !isMotionChatterActive() &&
-            !isPhysicallyStill()
+        // walking steps at once without live TYPE_STEP_DETECTOR pulses. Reject it whenever stillness
+        // was recently confirmed (until real motion occurs) or delta exceeds one plausible burst.
+        val stillnessRecentlyConfirmed = stillnessConfirmedAtMs > 0L &&
+            nowMs - stillnessConfirmedAtMs in 0L until STILLNESS_WAKE_COOLDOWN_MS
+        val hardwareCoProcessorWakeBatch = rawDelta in HARDWARE_WAKE_BATCH_MIN_STEPS..MAX_PLAUSIBLE_WAKE_BATCH_STEPS &&
+            !stillnessRecentlyConfirmed &&
+            !isMotionChatterActive(nowMs) &&
+            !isPhysicallyStill(nowMs)
 
         if (isCadenceRegular() || imuCadenceOk || hardwareCoProcessorWakeBatch) {
             gaitVerified = true
             lastVerifiedStepMs = nowMs
             streakStartWallMs = pendingStartMs.takeIf { it > 0L } ?: nowMs
             val release = if (hardwareCoProcessorWakeBatch && recentWallTimestampsMs.isEmpty()) {
-                pendingCounterSteps
+                clampIfImuDense(pendingCounterSteps, nowMs)
             } else {
-                clampInitialBurst(pendingCounterSteps)
+                clampInitialBurst(pendingCounterSteps, nowMs)
             }
             pendingCounterSteps = 0
             pendingStartMs = 0L
@@ -419,14 +472,18 @@ class HumanStepFilter {
         return 0
     }
 
-    private fun clampInitialBurst(steps: Int): Int {
+    private fun clampInitialBurst(steps: Int, nowMs: Long = lastImuWallMs): Int {
         if (steps <= 0) return 0
-        // Cap initial confirmation burst if IMU was actively streaming and saw clearly fewer physical cycles,
+        // Cap initial confirmation burst if IMU was actively streaming and saw fewer physical cycles,
         // or if unverified spikes > max plausible ramp-up.
         val detectorCount = recentWallTimestampsMs.size
-        val imuCeiling = if (lastImuSensorTsMs > 0L && imuAnalyzer.hasDenseRecentWindow(lastImuSensorTsMs)) {
+        val imuCeiling = if (isImuFresh(nowMs) && imuAnalyzer.hasDenseRecentWindow(lastImuSensorTsMs, minSpanMs = 1_150L)) {
             val imuPeaks = imuAnalyzer.recentImuPeakCount(6_000L, lastImuSensorTsMs)
-            if (imuPeaks >= 3) imuPeaks + 2 else Int.MAX_VALUE
+            when {
+                imuAnalyzer.isPhysicallyStill(lastImuSensorTsMs) -> 0
+                imuPeaks >= 3 -> imuPeaks + 2
+                else -> Int.MAX_VALUE
+            }
         } else {
             Int.MAX_VALUE
         }
@@ -447,17 +504,20 @@ class HumanStepFilter {
         val remainingPlausible = (maxPlausibleTotal - committedInStreak).coerceAtLeast(delta.coerceAtMost(3))
         var capped = delta.coerceAtMost(remainingPlausible)
 
-        if (lastImuSensorTsMs > 0L && imuAnalyzer.hasDenseRecentWindow(lastImuSensorTsMs)) {
+        if (isImuFresh(nowMs) && imuAnalyzer.hasDenseRecentWindow(lastImuSensorTsMs, minSpanMs = 1_150L)) {
             val imuPeaks = imuAnalyzer.recentImuPeakCount(4_000L, lastImuSensorTsMs)
-            if (imuPeaks >= 2 && capped > imuPeaks + 2) {
-                capped = imuPeaks + 2
+            capped = when {
+                imuAnalyzer.isPhysicallyStill(lastImuSensorTsMs) -> 0
+                imuPeaks >= 2 && capped > imuPeaks + 2 -> imuPeaks + 2
+                else -> capped
             }
         }
         return capped.coerceAtLeast(0)
     }
 
-    private fun clampIfImuDense(steps: Int): Int {
-        if (lastImuSensorTsMs > 0L && imuAnalyzer.hasDenseRecentWindow(lastImuSensorTsMs)) {
+    private fun clampIfImuDense(steps: Int, nowMs: Long = lastImuWallMs): Int {
+        if (isImuFresh(nowMs) && imuAnalyzer.hasDenseRecentWindow(lastImuSensorTsMs, minSpanMs = 1_150L)) {
+            if (imuAnalyzer.isPhysicallyStill(lastImuSensorTsMs)) return 0
             val imuPeaks = imuAnalyzer.recentImuPeakCount(6_000L, lastImuSensorTsMs)
             if (imuPeaks >= 3) {
                 return steps.coerceAtMost(imuPeaks + 2)
@@ -478,12 +538,14 @@ class HumanStepFilter {
         imuAnalyzer.reset()
         lastDetectorStepMs = 0L
         lastImuSensorTsMs = 0L
+        lastImuWallMs = 0L
         pendingCounterSteps = 0
         pendingStartMs = 0L
         lastVerifiedStepMs = 0L
         gaitVerified = false
         streakStartWallMs = 0L
         committedInStreak = 0
+        stillnessConfirmedAtMs = 0L
     }
 
     private fun discardUnverifiedAndSeal() {
@@ -547,6 +609,9 @@ class HumanStepFilter {
         private const val MIN_FALLBACK_CONFIRM_STEPS = 5
         private const val MIN_IMU_FALLBACK_BATCH = 4
         private const val HARDWARE_WAKE_BATCH_MIN_STEPS = 12
+        private const val MAX_PLAUSIBLE_WAKE_BATCH_STEPS = 5_000
+        private const val STILLNESS_WAKE_COOLDOWN_MS = 15 * 60_000L
+        private const val MAX_IMU_WALL_STALENESS_MS = 2_500L
         private const val INTERVAL_WINDOW_SIZE = 10
         private const val STEP_WINDOW_SIZE = 24
         private const val MIN_MEAN_INTERVAL_MS = 300.0

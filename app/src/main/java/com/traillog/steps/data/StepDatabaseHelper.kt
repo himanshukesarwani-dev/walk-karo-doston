@@ -166,6 +166,26 @@ class StepDatabaseHelper(context: Context) :
         }
     }
 
+    fun resetStepsForDate(date: String) {
+        val db = writableDatabase
+        val now = Instant.now().toString()
+        db.beginTransaction()
+        try {
+            val existing = getEntry(date)
+            val values = ContentValues().apply {
+                put(COL_DATE, date)
+                put(COL_STEPS, 0)
+                put(COL_NOTE, existing?.note ?: "")
+                put(COL_TAG, existing?.tag?.label ?: "")
+                put(COL_UPDATED_AT, now)
+            }
+            db.insertWithOnConflict(TABLE_ENTRIES, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun insertWalkSession(session: WalkSession): Long {
         val values = walkContentValues(session)
         return writableDatabase.insert(TABLE_WALKS, null, values)

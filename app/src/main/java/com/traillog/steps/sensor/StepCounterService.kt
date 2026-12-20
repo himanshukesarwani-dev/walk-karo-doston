@@ -68,6 +68,9 @@ class StepCounterService : Service(), SensorEventListener {
     private var lastServiceDate = LocalDate.now().toString()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val imuIdleStopRunnable = Runnable {
+        if (stepFilter.isPhysicallyStill()) {
+            stepFilter.markStillnessConfirmed()
+        }
         unregisterImuVerification()
         stepFilter.onMotionStopped()
     }
@@ -80,6 +83,7 @@ class StepCounterService : Service(), SensorEventListener {
 
     private val significantMotionListener = object : TriggerEventListener() {
         override fun onTrigger(event: TriggerEvent?) {
+            stepFilter.onSignificantMotion()
             acquireProbeWakeLock(22_000L)
             registerStepSensors()
             flushHardwareStepCounter()

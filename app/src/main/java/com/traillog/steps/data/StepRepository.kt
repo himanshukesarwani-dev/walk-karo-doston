@@ -132,12 +132,14 @@ class StepRepository private constructor(context: Context) {
             val savedBootEpoch = prefs.getLong(KEY_BOOT_EPOCH_MS, -1L)
             val savedBootCount = prefs.getInt(KEY_LAST_BOOT_COUNT, -1)
             val savedElapsedMs = prefs.getLong(KEY_LAST_ELAPSED_MS, -1L)
+            val savedWallMs = prefs.getLong(KEY_LAST_DELTA_WALL_MS, -1L)
             val currentElapsedMs = SystemClock.elapsedRealtime()
             val currentBootEpoch = nowMs - currentElapsedMs
             val currentBootCount = runCatching {
                 Settings.Global.getInt(appContext.contentResolver, Settings.Global.BOOT_COUNT, -1)
             }.getOrDefault(-1)
             val lastDate = prefs.getString(KEY_LAST_DATE, null)
+            val elapsedSinceLastReadingMs = if (savedWallMs > 0L && nowMs > savedWallMs) nowMs - savedWallMs else -1L
 
             // Use hardware BOOT_COUNT and monotonic elapsedRealtime so timezone/NTP clock adjustments
             // can never spoof a device reboot and dump the full sensor total as ghost steps.
@@ -154,7 +156,8 @@ class StepRepository private constructor(context: Context) {
                 lastRecordedSensor = lastVal,
                 currentBootEpochMs = currentBootEpoch,
                 savedBootEpochMs = savedBootEpoch,
-                rebootDetectedOverride = rebootOverride
+                rebootDetectedOverride = rebootOverride,
+                elapsedSinceLastReadingMs = elapsedSinceLastReadingMs
             )
 
             prefs.edit()
@@ -162,6 +165,7 @@ class StepRepository private constructor(context: Context) {
                 .putLong(KEY_BOOT_EPOCH_MS, currentBootEpoch)
                 .putInt(KEY_LAST_BOOT_COUNT, currentBootCount)
                 .putLong(KEY_LAST_ELAPSED_MS, currentElapsedMs)
+                .putLong(KEY_LAST_DELTA_WALL_MS, nowMs)
                 .putString(KEY_LAST_DATE, today)
                 .apply()
 
@@ -198,7 +202,7 @@ class StepRepository private constructor(context: Context) {
      */
     fun reconcileBackgroundHardwareReading(totalStepsSinceBoot: Float): Int {
         val addedDelta = consumeRawHardwareDelta(totalStepsSinceBoot)
-        if (addedDelta >= BACKGROUND_RECOVERY_MIN_STEPS) {
+        if (addedDelta in BACKGROUND_RECOVERY_MIN_STEPS..MAX_BACKGROUND_RECOVERY_STEPS) {
             commitVerifiedSteps(addedDelta)
             return addedDelta
         }
@@ -316,6 +320,16 @@ class StepRepository private constructor(context: Context) {
         }
         TrailLogWidgetProvider.requestUpdate(appContext)
         scheduleRealtimePush(includeRoutes = true)
+    }
+
+    fun resetTodaySteps() {
+        val today = LocalDate.now().toString()
+        synchronized(lock) {
+            db.resetStepsForDate(today)
+            _entries.value = db.getAllEntries()
+        }
+        TrailLogWidgetProvider.requestUpdate(appContext)
+        scheduleRealtimePush(includeRoutes = false)
     }
 
     fun setDailyGoal(goal: Int) {
@@ -568,6 +582,7 @@ class StepRepository private constructor(context: Context) {
         private const val KEY_BOOT_EPOCH_MS = "last_boot_epoch_ms"
         private const val KEY_LAST_BOOT_COUNT = "last_boot_count"
         private const val KEY_LAST_ELAPSED_MS = "last_elapsed_ms"
+        private const val KEY_LAST_DELTA_WALL_MS = "last_sensor_wall_ms"
         private const val KEY_LAST_DATE = "last_sensor_date"
         private const val KEY_DAILY_GOAL = "daily_goal"
         private const val KEY_TRACKING_ENABLED = "tracking_enabled"
@@ -585,15 +600,21 @@ class StepRepository private constructor(context: Context) {
         private const val REALTIME_ROUTE_PUSH_INTERVAL_MS = 10_000L
         private const val BOOT_DRIFT_TOLERANCE_MS = 120_000L
         private const val VEHICLE_STALE_TIMEOUT_MS = 5 * 60_000L
-        private const val CROSS_DAY_SANITY_CAP = 50_000
+        private const val CROSS_DAY_SANITY_CAP = 12_000
+        private const val MAX_SINGLE_DELTA_SANITY_CAP = 12_000
+        private const val MAX_PLAUSIBLE_POST_BOOT_UNCOUNTED_STEPS = 4_000
+        private const val SMALL_COUNTER_JITTER_ALLOWANCE = 50
+        private const val MAX_HUMAN_DELTA_RATE_PER_SEC = 4.5
         private const val BACKGROUND_RECOVERY_MIN_STEPS = 25
+        private const val MAX_BACKGROUND_RECOVERY_STEPS = 6_000
 
         internal fun computeHardwareStepDelta(
             totalStepsSinceBoot: Float,
             lastRecordedSensor: Float,
             currentBootEpochMs: Long,
             savedBootEpochMs: Long,
-            rebootDetectedOverride: Boolean? = null
+            rebootDetectedOverride: Boolean? = null,
+            elapsedSinceLastReadingMs: Long = -1L
         ): Int {
             val currentInt = kotlin.math.round(totalStepsSinceBoot.toDouble()).toInt().coerceAtLeast(0)
             if (lastRecordedSensor < 0f) return 0
@@ -602,11 +623,27 @@ class StepRepository private constructor(context: Context) {
                 savedBootEpochMs > 0L &&
                     kotlin.math.abs(currentBootEpochMs - savedBootEpochMs) > BOOT_DRIFT_TOLERANCE_MS
                 )
-            return when {
-                rebooted -> currentInt
+            val raw = when {
+                rebooted -> {
+                    // Reject retained multi-day sensor hub totals (e.g. 110k steps) on soft framework/boot drift
+                    if (currentInt <= MAX_PLAUSIBLE_POST_BOOT_UNCOUNTED_STEPS) currentInt else 0
+                }
                 currentInt >= lastInt -> currentInt - lastInt
-                else -> currentInt
+                // Count as post-reboot reset only if counter dropped sharply to a small post-boot total;
+                // ignore tiny OEM sensor fluctuations so cumulative step counts never duplicate.
+                lastInt - currentInt > SMALL_COUNTER_JITTER_ALLOWANCE &&
+                    currentInt <= MAX_PLAUSIBLE_POST_BOOT_UNCOUNTED_STEPS &&
+                    currentInt < lastInt / 2 -> currentInt
+                else -> 0
             }
+            if (raw <= 0) return 0
+            if (raw > MAX_SINGLE_DELTA_SANITY_CAP) return 0
+            if (elapsedSinceLastReadingMs >= 0L) {
+                val elapsedSec = elapsedSinceLastReadingMs / 1000.0
+                val maxHumanForElapsed = (elapsedSec * MAX_HUMAN_DELTA_RATE_PER_SEC + 45.0).toInt()
+                if (raw > maxHumanForElapsed) return 0
+            }
+            return raw
         }
 
         @Volatile

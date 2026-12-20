@@ -25,7 +25,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -40,8 +42,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,6 +76,7 @@ fun SettingsSheet(
     streakReminderEnabled: Boolean,
     autoUpdateEnabled: Boolean,
     appUpdateState: AppUpdateUiState,
+    todaySteps: Int,
     readiness: PermissionReadiness,
     cloudConfig: CloudConfig,
     onDismiss: () -> Unit,
@@ -80,6 +85,7 @@ fun SettingsSheet(
     onToggleStreakReminder: (Boolean) -> Unit,
     onToggleAutoUpdate: (Boolean) -> Unit,
     onCheckOrApplyUpdate: () -> Unit,
+    onResetTodaySteps: () -> Unit,
     onOpenGoalEditor: () -> Unit,
     onOpenCloudSetup: () -> Unit,
     onExportJson: () -> Unit,
@@ -87,6 +93,7 @@ fun SettingsSheet(
     onOpenTrackingHealth: () -> Unit
 ) {
     val nf = NumberFormat.getIntegerInstance()
+    var showResetConfirm by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -294,7 +301,50 @@ fun SettingsSheet(
                     onCheckOrApplyUpdate()
                 }
             )
+            HorizontalDivider(color = TrailPalette.RuleLine)
+
+            SettingsRow(
+                label = "Reset Today's Steps",
+                value = "${nf.format(todaySteps)} steps",
+                valueColor = if (todaySteps > 0) TrailPalette.CrimsonError else TrailPalette.InkSecondary,
+                onClick = {
+                    if (todaySteps > 0) {
+                        showResetConfirm = true
+                    }
+                }
+            )
         }
+    }
+
+    if (showResetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            containerColor = TrailPalette.StoneElevated,
+            titleContentColor = TrailPalette.InkPrimary,
+            textContentColor = TrailPalette.InkSecondary,
+            title = { Text("Reset today's steps?") },
+            text = {
+                Text(
+                    "Sets today's step count (${nf.format(todaySteps)}) back to 0 without affecting your past days or saved walks."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showResetConfirm = false
+                        onDismiss()
+                        onResetTodaySteps()
+                    }
+                ) {
+                    Text("Reset to 0", color = TrailPalette.CrimsonError)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetConfirm = false }) {
+                    Text("Cancel", color = TrailPalette.InkSecondary)
+                }
+            }
+        )
     }
 }
 

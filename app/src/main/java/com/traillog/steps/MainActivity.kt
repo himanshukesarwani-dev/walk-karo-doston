@@ -845,6 +845,7 @@ private fun TrailLogRoot(
             streakReminderEnabled = streakReminderEnabled,
             autoUpdateEnabled = autoUpdateEnabled,
             appUpdateState = appUpdateState,
+            todaySteps = todayEntry?.steps ?: 0,
             readiness = readiness,
             cloudConfig = cloudConfig,
             onDismiss = { showSettingsSheet = false },
@@ -861,6 +862,10 @@ private fun TrailLogRoot(
                     is AppUpdateUiState.Available -> viewModel.downloadAppUpdate(upd.info)
                     else -> viewModel.checkForAppUpdatesIfNeeded(force = true)
                 }
+            },
+            onResetTodaySteps = {
+                viewModel.resetTodaySteps()
+                scope.launch { snackbarHostState.showSnackbar("Today's steps reset to 0") }
             },
             onOpenGoalEditor = { showGoalSheet = true },
             onOpenCloudSetup = { showCloudSetupSheet = true },

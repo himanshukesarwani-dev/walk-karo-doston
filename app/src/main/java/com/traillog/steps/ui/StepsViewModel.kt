@@ -195,6 +195,10 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
         repository.deleteEntry(date)
     }
 
+    fun resetTodaySteps() {
+        repository.resetTodaySteps()
+    }
+
     fun deleteWalk(walkId: Long) {
         repository.deleteWalkSession(walkId)
     }
