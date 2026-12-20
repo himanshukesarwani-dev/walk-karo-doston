@@ -215,8 +215,9 @@ class StepCounterService : Service(), SensorEventListener {
             }
             ACTION_VEHICLE_STATE -> {
                 val inVehicle = intent.getBooleanExtra(EXTRA_IN_VEHICLE, false)
+                val confirmedVehicleTrip = intent.getBooleanExtra(EXTRA_CONFIRMED_VEHICLE_TRIP, false)
                 flushHardwareStepCounter()
-                repository.setInVehicle(inVehicle)
+                repository.setInVehicle(inVehicle, confirmedVehicleTrip = confirmedVehicleTrip)
                 if (inVehicle) {
                     stepFilter.resetAll()
                     accelerometerFallback.reset()
@@ -775,6 +776,7 @@ class StepCounterService : Service(), SensorEventListener {
         private const val EXTRA_FROM_UI = "from_ui"
         private const val EXTRA_FOREGROUND_DISPATCH = "fg_dispatch"
         private const val EXTRA_IN_VEHICLE = "in_vehicle"
+        private const val EXTRA_CONFIRMED_VEHICLE_TRIP = "confirmed_vehicle_trip"
 
         private fun startServiceSafely(
             context: Context,
@@ -822,10 +824,11 @@ class StepCounterService : Service(), SensorEventListener {
             startServiceSafely(context, intent, foregroundPreferred = true)
         }
 
-        fun notifyVehicleState(context: Context, inVehicle: Boolean) {
+        fun notifyVehicleState(context: Context, inVehicle: Boolean, confirmedVehicleTrip: Boolean = false) {
             val intent = Intent(context, StepCounterService::class.java).apply {
                 action = ACTION_VEHICLE_STATE
                 putExtra(EXTRA_IN_VEHICLE, inVehicle)
+                putExtra(EXTRA_CONFIRMED_VEHICLE_TRIP, confirmedVehicleTrip)
             }
             startServiceSafely(context, intent, foregroundPreferred = true)
         }

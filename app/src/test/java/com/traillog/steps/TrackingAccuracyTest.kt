@@ -1194,4 +1194,58 @@ class TrackingAccuracyTest {
             )
         )
     }
+
+    @Test
+    fun longerBreakUpToEightyMinutesInSameParkContinuesOneWalk() {
+        val baseEnd = 1_797_100_000_000L
+        val earlier = WalkSession(
+            id = 55L,
+            date = "2026-12-19",
+            title = "Evening Walk",
+            startTimeMs = baseEnd - 30 * 60_000L,
+            endTimeMs = baseEnd,
+            steps = 2500,
+            distanceMeters = 1900.0,
+            points = listOf(
+                RoutePoint(25.3060, 83.0100, baseEnd - 25 * 60_000L, 5f),
+                RoutePoint(25.3075, 83.0115, baseEnd - 12 * 60_000L, 5f),
+                RoutePoint(25.3065, 83.0106, baseEnd, 5f)
+            )
+        )
+
+        // 75-minute break within 260m of the loop still resumes as one singular walk
+        assertTrue(
+            AutoWalkTracker.isSameParkContinuation(
+                previous = earlier,
+                candidateDate = "2026-12-19",
+                candidateStartMs = baseEnd + 75 * 60_000L,
+                candidateLat = 25.3082,
+                candidateLng = 83.0120
+            )
+        )
+
+        // Merging two split sessions preserves total steps, points, and records the break gap
+        val part2Start = baseEnd + 18 * 60_000L
+        val part2End = part2Start + 25 * 60_000L
+        val second = WalkSession(
+            id = 56L,
+            date = "2026-12-19",
+            title = "Evening Walk 2",
+            startTimeMs = part2Start,
+            endTimeMs = part2End,
+            steps = 2100,
+            distanceMeters = 1600.0,
+            points = listOf(
+                RoutePoint(25.3066, 83.0107, part2Start, 5f),
+                RoutePoint(25.3078, 83.0118, part2End, 5f)
+            )
+        )
+        val merged = StepRepository.mergeWalkSessions(listOf(earlier, second))!!
+        assertEquals(55L, merged.id)
+        assertEquals(4600, merged.steps)
+        assertEquals(3500.0, merged.distanceMeters, 0.01)
+        assertEquals(5, merged.points.size)
+        assertEquals(1, merged.effectiveBreaks.size)
+        assertEquals(18 * 60_000L, merged.effectiveBreaks.first().durationMs)
+    }
 }

@@ -139,6 +139,19 @@ class AutoWalkTracker(
         }
 
         if (isRecording) {
+            val pauseGapMs = nowMs - lastStepTimeMs
+            if (pauseGapMs >= MIN_RECORDED_BREAK_MS) {
+                val anchor = walkPoints.lastOrNull()
+                activeWalkBreaks.add(
+                    WalkBreak(
+                        startTimeMs = lastStepTimeMs,
+                        endTimeMs = nowMs,
+                        lat = anchor?.lat,
+                        lng = anchor?.lng
+                    )
+                )
+                justResumedFromBreak = true
+            }
             walkSteps += delta
             lastStepTimeMs = nowMs
             recentBursts.addLast(nowMs to delta)
@@ -556,7 +569,9 @@ class AutoWalkTracker(
     }
 
     private fun cutOffVehicleWalk(pointTs: Long, nowMs: Long) {
-        repository.setInVehicle(true, nowMs)
+        // Use a temporary vehicle cooldown without permanently blocking same-park resume,
+        // in case urban/tree GPS multipath caused two brief high-speed jumps while walking.
+        repository.setInVehicle(true, nowMs, confirmedVehicleTrip = false)
         rollbackTrailingFastPoints(pointTs)
         finishWalkIfActive()
     }
@@ -566,8 +581,8 @@ class AutoWalkTracker(
         private const val BURST_START_STEPS = 6
         private const val ACTIVITY_MIN_STEPS_TO_START = 4
         private const val CADENCE_WINDOW_MS = 12_000L
-        private const val IDLE_TIMEOUT_MS = 30_000L
-        private const val STILL_EXIT_GRACE_MS = 10_000L
+        private const val IDLE_TIMEOUT_MS = 180_000L
+        private const val STILL_EXIT_GRACE_MS = 90_000L
         private const val IDLE_CHECK_INTERVAL_MS = 10_000L
         private const val MAX_STEP_GAP_FOR_POINT_MS = 20_000L
         private const val STALE_PREWALK_TOLERANCE_MS = 5_000L
@@ -595,10 +610,10 @@ class AutoWalkTracker(
         private const val COMPACT_SAVE_DISTANCE_M = 60.0
         private const val COMPACT_DISPLACEMENT_M = 22.0
         private const val COMPACT_MIN_METERS_PER_STEP = 0.08
-        private const val MAX_PARK_BREAK_MS = 45 * 60_000L
+        private const val MAX_PARK_BREAK_MS = 90 * 60_000L
         private const val MIN_RECORDED_BREAK_MS = 60_000L
-        private const val MAX_PARK_BOUNDARY_DIST_M = 200.0
-        private const val MAX_BREAK_RESUME_DRIFT_M = 350.0
+        private const val MAX_PARK_BOUNDARY_DIST_M = 350.0
+        private const val MAX_BREAK_RESUME_DRIFT_M = 600.0
 
         internal fun mergeResumedWalkBreaks(
             previous: WalkSession,

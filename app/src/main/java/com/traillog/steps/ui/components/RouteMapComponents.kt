@@ -822,7 +822,8 @@ fun DayWalksSheet(
     steps: Int,
     walks: List<WalkSession>,
     onDismiss: () -> Unit,
-    onOpenWalk: (WalkSession) -> Unit
+    onOpenWalk: (WalkSession) -> Unit,
+    onMergeWalks: () -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val nf = NumberFormat.getIntegerInstance()
@@ -888,6 +889,23 @@ fun DayWalksSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
             HorizontalDivider(color = TrailPalette.RuleLine)
+
+            if (walks.size >= 2) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onMergeWalks) {
+                        Text(
+                            text = "Combine into 1 walk",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TrailPalette.Vermilion
+                        )
+                    }
+                }
+            }
 
             if (walks.isEmpty()) {
                 Text(

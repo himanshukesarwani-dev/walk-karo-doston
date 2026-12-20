@@ -36,7 +36,11 @@ class ActivityTransitionReceiver : BroadcastReceiver() {
 
             if (isVehicle) {
                 val entering = event.transitionType == ActivityTransition.ACTIVITY_TRANSITION_ENTER
-                StepCounterService.notifyVehicleState(context, inVehicle = entering)
+                StepCounterService.notifyVehicleState(
+                    context = context,
+                    inVehicle = entering,
+                    confirmedVehicleTrip = entering
+                )
                 continue
             }
 
@@ -74,7 +78,11 @@ class ActivityTransitionReceiver : BroadcastReceiver() {
 
         when {
             vehicleConf >= 55 && footConf < 35 -> {
-                StepCounterService.notifyVehicleState(context, inVehicle = true)
+                StepCounterService.notifyVehicleState(
+                    context = context,
+                    inVehicle = true,
+                    confirmedVehicleTrip = (vehicleConf >= 82 && footConf < 15)
+                )
             }
             footConf >= 65 && vehicleConf < 25 -> {
                 StepCounterService.notifyVehicleState(context, inVehicle = false)

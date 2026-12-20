@@ -751,6 +751,13 @@ private fun TrailLogRoot(
                 onDismiss = { selectedDayDetail = null },
                 onOpenWalk = { walk ->
                     selectedWalk = walk
+                },
+                onMergeWalks = {
+                    if (viewModel.mergeWalksForDate(dateKey)) {
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Combined into 1 singular walk")
+                        }
+                    }
                 }
             )
         }

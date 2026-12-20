@@ -203,6 +203,10 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
         repository.deleteWalkSession(walkId)
     }
 
+    fun mergeWalksForDate(date: String): Boolean {
+        return repository.mergeWalksForDate(date)
+    }
+
     fun startWalkNow() {
         StepCounterService.forceStartWalk(getApplication())
     }

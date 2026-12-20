@@ -104,9 +104,13 @@ class StepRepository private constructor(context: Context) {
         prefs.edit().putString(KEY_LAST_REMINDER_DATE, date).apply()
     }
 
-    fun setInVehicle(inVehicle: Boolean, nowMs: Long = System.currentTimeMillis()) {
+    fun setInVehicle(
+        inVehicle: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+        confirmedVehicleTrip: Boolean = false
+    ) {
         inVehicleUntilMs = if (inVehicle) nowMs + VEHICLE_STALE_TIMEOUT_MS else 0L
-        if (inVehicle) {
+        if (inVehicle && confirmedVehicleTrip) {
             lastVehicleConfirmedMs = maxOf(lastVehicleConfirmedMs, nowMs)
         }
     }
@@ -308,12 +312,63 @@ class StepRepository private constructor(context: Context) {
         synchronized(lock) {
             val updatedRows = if (session.id > 0L) db.updateWalkSession(session) else 0
             if (updatedRows == 0) {
-                db.insertWalkSession(session)
+                val previousSameDay = _walks.value.firstOrNull { it.date == session.date }
+                val shouldAutoMerge = previousSameDay != null &&
+                    !wasInVehicleAfter(previousSameDay.endTimeMs) &&
+                    session.points.isNotEmpty() &&
+                    (
+                        com.traillog.steps.sensor.AutoWalkTracker.isSameParkContinuation(
+                            previous = previousSameDay,
+                            candidateDate = session.date,
+                            candidateStartMs = session.startTimeMs,
+                            candidateLat = session.points.first().lat,
+                            candidateLng = session.points.first().lng
+                        ) || com.traillog.steps.sensor.AutoWalkTracker.isSameParkContinuation(
+                            previous = previousSameDay,
+                            candidateDate = session.date,
+                            candidateStartMs = session.startTimeMs,
+                            candidateLat = session.points.last().lat,
+                            candidateLng = session.points.last().lng
+                        )
+                    )
+                if (shouldAutoMerge && previousSameDay != null) {
+                    val merged = mergeWalkSessions(listOf(previousSameDay, session))
+                    if (merged != null) {
+                        db.updateWalkSession(merged)
+                    } else {
+                        db.insertWalkSession(session)
+                    }
+                } else {
+                    db.insertWalkSession(session)
+                }
             }
             _walks.value = db.getAllWalkSessions()
         }
         TrailLogWidgetProvider.requestUpdate(appContext)
         scheduleRealtimePush(includeRoutes = true)
+    }
+
+    fun mergeWalksForDate(date: String): Boolean {
+        var didMerge = false
+        synchronized(lock) {
+            val dayWalks = db.getAllWalkSessions().filter { it.date == date }
+            if (dayWalks.size >= 2) {
+                val merged = mergeWalkSessions(dayWalks)
+                if (merged != null) {
+                    db.updateWalkSession(merged)
+                    dayWalks.filter { it.id != merged.id }.forEach { redundant ->
+                        db.deleteWalkSession(redundant.id)
+                    }
+                    _walks.value = db.getAllWalkSessions()
+                    didMerge = true
+                }
+            }
+        }
+        if (didMerge) {
+            TrailLogWidgetProvider.requestUpdate(appContext)
+            scheduleRealtimePush(includeRoutes = true)
+        }
+        return didMerge
     }
 
     fun deleteWalkSession(walkId: Long) {
@@ -664,6 +719,51 @@ class StepRepository private constructor(context: Context) {
                 if (raw > maxHumanForElapsed) return 0
             }
             return raw
+        }
+
+        internal fun mergeWalkSessions(sessions: List<WalkSession>): WalkSession? {
+            if (sessions.isEmpty()) return null
+            val ordered = sessions.sortedBy { it.startTimeMs }
+            if (ordered.size == 1) return ordered.first()
+            val primary = ordered.first()
+            val combinedPoints = mutableListOf<RoutePoint>()
+            val combinedBreaks = mutableListOf<WalkBreak>()
+            combinedPoints.addAll(primary.points)
+            combinedBreaks.addAll(primary.effectiveBreaks)
+            var totalSteps = primary.steps
+            var totalDist = primary.distanceMeters
+            var endMs = primary.endTimeMs
+
+            for (i in 1 until ordered.size) {
+                val prev = ordered[i - 1]
+                val cur = ordered[i]
+                val gapMs = cur.startTimeMs - maxOf(prev.endTimeMs, endMs)
+                if (gapMs >= 60_000L) {
+                    val anchor = combinedPoints.lastOrNull() ?: cur.points.firstOrNull()
+                    combinedBreaks.add(
+                        WalkBreak(
+                            startTimeMs = maxOf(prev.endTimeMs, endMs),
+                            endTimeMs = cur.startTimeMs,
+                            lat = anchor?.lat,
+                            lng = anchor?.lng
+                        )
+                    )
+                }
+                combinedBreaks.addAll(cur.effectiveBreaks)
+                combinedPoints.addAll(cur.points)
+                totalSteps += cur.steps
+                totalDist += cur.distanceMeters
+                endMs = maxOf(endMs, cur.endTimeMs)
+            }
+
+            return primary.copy(
+                startTimeMs = primary.startTimeMs,
+                endTimeMs = maxOf(primary.startTimeMs, endMs),
+                steps = totalSteps,
+                distanceMeters = totalDist,
+                points = combinedPoints,
+                breaks = combinedBreaks
+            )
         }
 
         @Volatile
