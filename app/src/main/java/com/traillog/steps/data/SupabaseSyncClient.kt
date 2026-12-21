@@ -26,9 +26,15 @@ class SupabaseSyncClient {
         runCatching {
             require(config.isConfigured) { "Supabase URL and anon key are required." }
             val walksByDate = walks.groupBy { it.date }
+            val todayKey = LocalDate.now().toString()
             val payloadEntries = JSONArray()
             for (entry in entries.take(30)) {
-                val mappedMeters = walksByDate[entry.date]?.sumOf { it.distanceMeters } ?: 0.0
+                val dayWalks = walksByDate[entry.date].orEmpty()
+                val mappedMeters = if (entry.date == todayKey) {
+                    StepMetricsCalculator.computeMappedMetersToday(dayWalks, liveWalk)
+                } else {
+                    dayWalks.sumOf { it.distanceMeters }
+                }
                 payloadEntries.put(
                     JSONObject().apply {
                         put("date", entry.date)
@@ -500,11 +506,25 @@ class SupabaseSyncClient {
 
         fun extractInviteCode(raw: String): String {
             val trimmed = raw.trim()
-            if (trimmed.contains("code=")) {
-                return trimmed.substringAfter("code=").substringBefore("&").trim().uppercase()
+            val queryMatch = Regex("(?i)(?:^|[?&\\s])code=([A-Za-z0-9-]+)").find(trimmed)
+            if (queryMatch != null) {
+                return queryMatch.groupValues[1].trim().uppercase()
             }
-            if (trimmed.contains("/join/")) {
-                return trimmed.substringAfter("/join/").substringBefore("?").trim().uppercase()
+            if (trimmed.contains("/join/", ignoreCase = true)) {
+                val afterJoin = trimmed.substring(trimmed.indexOf("/join/", ignoreCase = true) + 6)
+                val cleaned = afterJoin
+                    .substringBefore("?")
+                    .substringBefore("#")
+                    .trim('/')
+                    .lineSequence()
+                    .firstOrNull()
+                    .orEmpty()
+                    .trim()
+                if (cleaned.isNotEmpty()) return cleaned.uppercase()
+            }
+            if (trimmed.contains("#")) {
+                val frag = trimmed.substringAfterLast("#").substringBefore("?").trim('/').trim()
+                if (frag.isNotEmpty()) return frag.uppercase().filter { it.isLetterOrDigit() || it == '-' }
             }
             return trimmed.uppercase().filter { it.isLetterOrDigit() || it == '-' }
         }

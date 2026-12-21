@@ -46,7 +46,16 @@ class StepSnapshotWorker(
         repository.ensureTodayEntryInitialized()
         StepCounterService.tryReviveFromBackground(applicationContext)
 
-        if (!StepCounterService.isServiceRunning) {
+        val hasActivityPermission = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                applicationContext,
+                android.Manifest.permission.ACTIVITY_RECOGNITION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+
+        if (!StepCounterService.isServiceRunning && hasActivityPermission) {
             val sensorManager =
                 applicationContext.getSystemService(Context.SENSOR_SERVICE) as SensorManager
             val stepSensor = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)

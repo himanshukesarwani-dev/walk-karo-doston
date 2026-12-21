@@ -79,7 +79,7 @@ class AutoWalkTracker(
         if (cached != null && nowMs - cached.time <= 30_000L && (!cached.hasAccuracy() || cached.accuracy <= MAX_ACCURACY_M)) {
             if (!cached.hasSpeed() || cached.speed < RIDING_SUSPECT_SPEED_MPS) {
                 prewarmAnchorLocation = cached
-                prewarmAnchorTimeMs = nowMs
+                prewarmAnchorTimeMs = if (cached.time > 0L) cached.time else nowMs
                 return
             }
         }
@@ -106,6 +106,11 @@ class AutoWalkTracker(
 
     private val locationWatchdogRunnable = Runnable {
         if (isRecording && !receivedFixSinceStart) {
+            if (gmsLocationActive) {
+                runCatching { fusedClient.removeLocationUpdates(locationCallback) }
+                gmsLocationActive = false
+            }
+            locationActive = false
             startFrameworkLocationUpdates()
         }
     }
@@ -210,6 +215,9 @@ class AutoWalkTracker(
             lastStepTimeMs = nowMs
             return
         }
+        while (recentBursts.isNotEmpty() && nowMs - recentBursts.first().first > CADENCE_WINDOW_MS) {
+            recentBursts.removeFirst()
+        }
         // Wait for at least minimal real step momentum before turning on high-accuracy GPS,
         // so indoor pickups / desk shifts don't spin up noisy building GPS traces.
         val buffered = recentBursts.sumOf { it.second }
@@ -232,8 +240,8 @@ class AutoWalkTracker(
         handler.removeCallbacks(idleChecker)
 
         val endMs = lastStepTimeMs.coerceAtLeast(walkStartTimeMs)
-        if (isGenuineOutdoorWalk(walkPoints, walkSteps, walkDistanceMeters)) {
-            val session = WalkSession(
+        val sessionToSave = if (isGenuineOutdoorWalk(walkPoints, walkSteps, walkDistanceMeters)) {
+            WalkSession(
                 id = activeSessionId,
                 date = activeWalkDate,
                 title = activeWalkTitle.ifBlank { buildWalkTitle(walkStartTimeMs) },
@@ -244,9 +252,11 @@ class AutoWalkTracker(
                 points = walkPoints.toList(),
                 breaks = activeWalkBreaks.toList()
             )
-            repository.saveWalkSession(session)
+        } else {
+            null
         }
 
+        // Clear live state BEFORE saving the completed session so Steps+Map totals never double-count.
         isRecording = false
         highSpeedStrikes = 0
         activeSessionId = 0L
@@ -260,6 +270,9 @@ class AutoWalkTracker(
         activeWalkBreaks.clear()
         recentBursts.clear()
         repository.updateLiveWalk(LiveWalkSnapshot())
+        if (sessionToSave != null) {
+            repository.saveWalkSession(sessionToSave)
+        }
         onStateUpdated()
     }
 
@@ -307,10 +320,19 @@ class AutoWalkTracker(
             return
         }
         val ts = if (anchor.time > 0L) anchor.time else nowMs
-        if (ts < walkStartTimeMs - 15_000L) return
+        if (ts < walkStartTimeMs - 15_000L) {
+            prewarmAnchorLocation = null
+            return
+        }
         val accuracy = if (anchor.hasAccuracy()) anchor.accuracy else MAX_ACCURACY_M
-        if (accuracy > MAX_ACCURACY_M) return
-        if (anchor.hasSpeed() && anchor.speed >= RIDING_SUSPECT_SPEED_MPS) return
+        if (accuracy > MAX_ACCURACY_M) {
+            prewarmAnchorLocation = null
+            return
+        }
+        if (anchor.hasSpeed() && anchor.speed >= RIDING_SUSPECT_SPEED_MPS) {
+            prewarmAnchorLocation = null
+            return
+        }
         if (!checkedParkResume && walkPoints.isEmpty()) {
             checkedParkResume = true
             tryResumeSameParkWalk(anchor.latitude, anchor.longitude)
@@ -348,6 +370,7 @@ class AutoWalkTracker(
                 .addOnFailureListener {
                     if (isRecording) {
                         gmsLocationActive = false
+                        locationActive = false
                         startFrameworkLocationUpdates()
                     }
                 }
@@ -356,6 +379,8 @@ class AutoWalkTracker(
             handler.removeCallbacks(locationWatchdogRunnable)
             handler.postDelayed(locationWatchdogRunnable, GMS_GPS_WATCHDOG_MS)
         }.onFailure {
+            gmsLocationActive = false
+            locationActive = false
             startFrameworkLocationUpdates()
         }
     }
@@ -522,8 +547,14 @@ class AutoWalkTracker(
         while (recentBursts.isNotEmpty() && nowMs - recentBursts.first().first > CADENCE_WINDOW_MS) {
             recentBursts.removeFirst()
         }
+        if (recentBursts.isEmpty()) return 0.0
         val steps = recentBursts.sumOf { it.second }
-        return steps / (CADENCE_WINDOW_MS / 1000.0)
+        val spanSec = if (recentBursts.size >= 2) {
+            ((nowMs - recentBursts.first().first) / 1000.0).coerceIn(1.5, CADENCE_WINDOW_MS / 1000.0)
+        } else {
+            2.0
+        }
+        return steps / spanSec
     }
 
     private fun rollbackTrailingFastPoints(cutoffNowMs: Long) {
@@ -739,9 +770,11 @@ class AutoWalkTracker(
             val r = 6_371_000.0
             val dLat = Math.toRadians(lat2 - lat1)
             val dLng = Math.toRadians(lng2 - lng1)
-            val a = sin(dLat / 2) * sin(dLat / 2) +
-                cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
-                sin(dLng / 2) * sin(dLng / 2)
+            val a = (
+                sin(dLat / 2) * sin(dLat / 2) +
+                    cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+                    sin(dLng / 2) * sin(dLng / 2)
+                ).coerceIn(0.0, 1.0)
             val c = 2 * atan2(sqrt(a), sqrt(1 - a))
             return r * c
         }

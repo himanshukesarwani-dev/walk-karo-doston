@@ -496,6 +496,7 @@ internal fun computeMonthGoalSummary(
     val safeGoal = dailyGoal.coerceAtLeast(1)
     var totalSteps = 0
     var elapsedDays = 0
+    var closedDays = 0
     var goalsHit = 0
     for (day in 1..month.lengthOfMonth()) {
         val date = month.atDay(day)
@@ -503,15 +504,19 @@ internal fun computeMonthGoalSummary(
         elapsedDays++
         val steps = entryMap[date.toString()]?.steps ?: 0
         totalSteps += steps
-        if (steps >= safeGoal) {
+        val hit = steps >= safeGoal
+        if (hit) {
             goalsHit++
+        }
+        if (date.isBefore(today) || hit) {
+            closedDays++
         }
     }
     return MonthGoalSummary(
         totalSteps = totalSteps,
         elapsedDays = elapsedDays,
         goalsHit = goalsHit,
-        goalsMissed = (elapsedDays - goalsHit).coerceAtLeast(0)
+        goalsMissed = (closedDays - goalsHit).coerceAtLeast(0)
     )
 }
 

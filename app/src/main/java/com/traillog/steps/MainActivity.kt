@@ -71,6 +71,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -110,7 +111,9 @@ import com.traillog.steps.ui.screens.TrackingHealthSheet
 import com.traillog.steps.ui.screens.TrendsScreen
 import com.traillog.steps.ui.theme.TrailLogTheme
 import com.traillog.steps.ui.theme.TrailPalette
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.NumberFormat
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -126,7 +129,9 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(AndroidColor.parseColor("#161513")),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.parseColor("#161513"))
         )
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             val darkTheme by viewModel.darkTheme.collectAsState()
@@ -227,7 +232,7 @@ private fun TrailLogRoot(
     var showTrackingHealthSheet by remember { mutableStateOf(false) }
     var showGoalSheet by remember { mutableStateOf(false) }
     var showBackgroundLocationGuide by remember { mutableStateOf(false) }
-    var autoTriggeredInstallDigest by remember { mutableStateOf<String?>(null) }
+    var autoTriggeredInstallDigest by rememberSaveable { mutableStateOf<String?>(null) }
     var showCreateGroupSheet by remember { mutableStateOf(false) }
     var showJoinGroupSheet by remember { mutableStateOf(false) }
     var showCloudSetupSheet by remember { mutableStateOf(false) }
@@ -278,14 +283,19 @@ private fun TrailLogRoot(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(viewModel.buildJsonExport().toByteArray())
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        val payload = viewModel.buildJsonExport().toByteArray()
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(payload)
+                        } ?: error("Could not open output stream")
+                    }
+                }.onSuccess {
+                    snackbarHostState.showSnackbar("Backup exported")
+                }.onFailure {
+                    snackbarHostState.showSnackbar("Could not export backup")
                 }
-            }.onSuccess {
-                scope.launch { snackbarHostState.showSnackbar("Backup exported") }
-            }.onFailure {
-                scope.launch { snackbarHostState.showSnackbar("Could not export backup") }
             }
         }
     }
@@ -294,21 +304,25 @@ private fun TrailLogRoot(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                    ?: error("Empty file")
-            }.onSuccess { raw ->
-                viewModel.importJsonBackup(raw) { result ->
-                    result.onSuccess { (eCount, wCount) ->
-                        scope.launch {
-                            snackbarHostState.showSnackbar("Restored $eCount days & $wCount routes")
-                        }
-                    }.onFailure {
-                        scope.launch { snackbarHostState.showSnackbar("Invalid backup file") }
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                            ?: error("Empty file")
                     }
+                }.onSuccess { raw ->
+                    viewModel.importJsonBackup(raw) { result ->
+                        result.onSuccess { (eCount, wCount) ->
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Restored $eCount days & $wCount routes")
+                            }
+                        }.onFailure {
+                            scope.launch { snackbarHostState.showSnackbar("Invalid backup file") }
+                        }
+                    }
+                }.onFailure {
+                    snackbarHostState.showSnackbar("Could not read backup file")
                 }
-            }.onFailure {
-                scope.launch { snackbarHostState.showSnackbar("Could not read backup file") }
             }
         }
     }

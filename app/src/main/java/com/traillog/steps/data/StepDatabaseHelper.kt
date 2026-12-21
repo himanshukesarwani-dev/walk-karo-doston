@@ -259,6 +259,37 @@ class StepDatabaseHelper(context: Context) :
         writableDatabase.delete(TABLE_WALKS, "$COL_WALK_ID = ?", arrayOf(walkId.toString()))
     }
 
+    fun replaceMergedWalkSession(merged: WalkSession, redundantIds: List<Long>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (merged.id > 0L) {
+                db.update(TABLE_WALKS, walkContentValues(merged), "$COL_WALK_ID = ?", arrayOf(merged.id.toString()))
+            } else {
+                db.insert(TABLE_WALKS, null, walkContentValues(merged))
+            }
+            for (rid in redundantIds) {
+                if (rid != merged.id && rid > 0L) {
+                    db.delete(TABLE_WALKS, "$COL_WALK_ID = ?", arrayOf(rid.toString()))
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun runInTransaction(block: () -> Unit) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            block()
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun mergeImportedEntry(entry: DailyStepEntry) {
         val db = writableDatabase
         db.beginTransaction()
@@ -337,44 +368,45 @@ class StepDatabaseHelper(context: Context) :
         return out
     }
 
-    private fun encodeBreaks(breaks: List<WalkBreak>): String {
-        val arr = JSONArray()
-        for (b in breaks) {
-            arr.put(
-                JSONArray().apply {
-                    put(b.startTimeMs)
-                    put(b.endTimeMs)
-                    put(b.lat ?: Double.NaN)
-                    put(b.lng ?: Double.NaN)
+    companion object {
+        internal fun encodeBreaks(breaks: List<WalkBreak>): String {
+            return breaks.joinToString(prefix = "[", postfix = "]", separator = ",") { b ->
+                val lat = b.lat
+                val lng = b.lng
+                if (lat != null && lat.isFinite() && lng != null && lng.isFinite()) {
+                    "[${b.startTimeMs},${b.endTimeMs},$lat,$lng]"
+                } else {
+                    "[${b.startTimeMs},${b.endTimeMs}]"
                 }
-            )
-        }
-        return arr.toString()
-    }
-
-    private fun decodeBreaks(raw: String?): List<WalkBreak> {
-        if (raw.isNullOrBlank()) return emptyList()
-        val out = mutableListOf<WalkBreak>()
-        runCatching {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val item = arr.getJSONArray(i)
-                val lat = item.optDouble(2, Double.NaN).takeIf { !it.isNaN() }
-                val lng = item.optDouble(3, Double.NaN).takeIf { !it.isNaN() }
-                out.add(
-                    WalkBreak(
-                        startTimeMs = item.getLong(0),
-                        endTimeMs = item.getLong(1),
-                        lat = lat,
-                        lng = lng
-                    )
-                )
             }
         }
-        return out
-    }
 
-    companion object {
+        internal fun decodeBreaks(raw: String?): List<WalkBreak> {
+            if (raw.isNullOrBlank()) return emptyList()
+            val out = mutableListOf<WalkBreak>()
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val item = arr.getJSONArray(i)
+                    val lat = if (item.length() > 2 && !item.isNull(2)) {
+                        item.optDouble(2, Double.NaN).takeIf { !it.isNaN() }
+                    } else null
+                    val lng = if (item.length() > 3 && !item.isNull(3)) {
+                        item.optDouble(3, Double.NaN).takeIf { !it.isNaN() }
+                    } else null
+                    out.add(
+                        WalkBreak(
+                            startTimeMs = item.getLong(0),
+                            endTimeMs = item.getLong(1),
+                            lat = lat,
+                            lng = lng
+                        )
+                    )
+                }
+            }
+            return out
+        }
+
         private const val DB_NAME = "traillog_steps.db"
         private const val DB_VERSION = 3
         private const val TABLE_ENTRIES = "daily_entries"

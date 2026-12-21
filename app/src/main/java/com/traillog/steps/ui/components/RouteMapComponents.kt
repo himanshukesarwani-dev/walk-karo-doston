@@ -1086,6 +1086,7 @@ private fun fitMapViewToGeoPoints(
     val clampedBox = BoundingBox(bounds[0], bounds[1], bounds[2], bounds[3])
 
     fun applyZoom() {
+        if (!view.isAttachedToWindow) return
         val minDim = minOf(view.width, view.height)
         if (minDim > 0) {
             val pad = minOf(if (interactive) 72 else 36, (minDim / 5).coerceAtLeast(8))
@@ -1093,8 +1094,10 @@ private fun fitMapViewToGeoPoints(
                 view.zoomToBoundingBox(clampedBox, false, pad, 18.0, null)
             }.isSuccess
             if (!fitOk) {
-                view.controller.setZoom(16.5)
-                view.controller.setCenter(geoPoints.first())
+                runCatching {
+                    view.controller.setZoom(16.5)
+                    view.controller.setCenter(geoPoints.first())
+                }
             }
         }
     }
@@ -1102,26 +1105,32 @@ private fun fitMapViewToGeoPoints(
     if (view.width > 0 && view.height > 0) {
         view.post { applyZoom() }
     } else {
-        view.addOnLayoutChangeListener(
-            object : android.view.View.OnLayoutChangeListener {
-                override fun onLayoutChange(
-                    v: android.view.View?,
-                    left: Int,
-                    top: Int,
-                    right: Int,
-                    bottom: Int,
-                    oldLeft: Int,
-                    oldTop: Int,
-                    oldRight: Int,
-                    oldBottom: Int
-                ) {
-                    if (view.width > 0 && view.height > 0) {
-                        view.removeOnLayoutChangeListener(this)
-                        view.post { applyZoom() }
-                    }
+        val layoutListener = object : android.view.View.OnLayoutChangeListener {
+            override fun onLayoutChange(
+                v: android.view.View?,
+                left: Int,
+                top: Int,
+                right: Int,
+                bottom: Int,
+                oldLeft: Int,
+                oldTop: Int,
+                oldRight: Int,
+                oldBottom: Int
+            ) {
+                if (view.width > 0 && view.height > 0) {
+                    view.removeOnLayoutChangeListener(this)
+                    view.post { applyZoom() }
                 }
             }
-        )
+        }
+        view.addOnLayoutChangeListener(layoutListener)
+        view.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: android.view.View) {}
+            override fun onViewDetachedFromWindow(v: android.view.View) {
+                view.removeOnLayoutChangeListener(layoutListener)
+                view.removeOnAttachStateChangeListener(this)
+            }
+        })
     }
 }
 
@@ -1139,7 +1148,7 @@ fun OsmRouteMapView(
     val analyzed = remember(points, lapSummary) {
         lapSummary ?: RouteLapAnalyzer.analyze(points)
     }
-    var hasFittedBounds by remember { mutableStateOf(false) }
+    var hasFittedBounds by remember(points.isEmpty()) { mutableStateOf(false) }
     var lastRecenterTrigger by remember { mutableIntStateOf(recenterTrigger) }
     val darkTileFilter = rememberDarkTileFilter()
     val mapView = rememberManagedOsmMapView(interactive = interactive)
@@ -1275,7 +1284,7 @@ fun OsmMultiRouteMapView(
     modifier: Modifier = Modifier
 ) {
     val isDark = TrailPalette.isDark
-    var hasFittedBounds by remember { mutableStateOf(false) }
+    var hasFittedBounds by remember(routes.isEmpty()) { mutableStateOf(false) }
     var lastRecenterTrigger by remember { mutableIntStateOf(recenterTrigger) }
     var lastFocusedKey by remember { mutableStateOf(selectedRouteKey) }
     val darkTileFilter = rememberDarkTileFilter()
@@ -1551,7 +1560,8 @@ fun MultiRouteMapDialog(
 ) {
     val nf = NumberFormat.getIntegerInstance()
     val validRoutes = remember(routes) { routes.filter { it.points.size >= 2 } }
-    var selectedKey by remember(validRoutes) { mutableStateOf<String?>(null) }
+    val validRouteKeys = remember(validRoutes) { validRoutes.map { routeKey(it) } }
+    var selectedKey by remember(validRouteKeys) { mutableStateOf<String?>(null) }
     var recenterTrigger by remember { mutableIntStateOf(0) }
     val isDark = TrailPalette.isDark
     val ringHexes = if (isDark) LAP_RING_HEXES_DARK else LAP_RING_HEXES_LIGHT

@@ -57,6 +57,7 @@ class StepCounterService : Service(), SensorEventListener {
     private var accelerometerSensor: Sensor? = null
     private var significantMotionSensor: Sensor? = null
     private var isForegroundActive = false
+    private var hasLocationForegroundType = false
     private var transitionsRegistered = false
     private var activityUpdatesActive = false
     private var sensorsRegistered = false
@@ -71,6 +72,7 @@ class StepCounterService : Service(), SensorEventListener {
     private var probeWakeLock: PowerManager.WakeLock? = null
     private var lastServiceDate = LocalDate.now().toString()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingVehicleExitRunnable: Runnable? = null
     private val imuIdleStopRunnable = Runnable {
         if (stepFilter.isPhysicallyStill()) {
             stepFilter.markStillnessConfirmed()
@@ -87,6 +89,7 @@ class StepCounterService : Service(), SensorEventListener {
 
     private val significantMotionListener = object : TriggerEventListener() {
         override fun onTrigger(event: TriggerEvent?) {
+            if (!isServiceRunning) return
             stepFilter.onSignificantMotion()
             acquireProbeWakeLock(4_500L)
             registerStepSensors()
@@ -187,6 +190,8 @@ class StepCounterService : Service(), SensorEventListener {
 
         when (intent?.action) {
             ACTION_STOP -> {
+                mainHandler.removeCallbacksAndMessages(null)
+                pendingVehicleExitRunnable = null
                 stopActivityUpdates()
                 unregisterActivityTransitions()
                 stepFilter.resetAll()
@@ -195,6 +200,7 @@ class StepCounterService : Service(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 stopForeground(true)
                 isForegroundActive = false
+                hasLocationForegroundType = false
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -217,17 +223,31 @@ class StepCounterService : Service(), SensorEventListener {
             ACTION_VEHICLE_STATE -> {
                 val inVehicle = intent.getBooleanExtra(EXTRA_IN_VEHICLE, false)
                 val confirmedVehicleTrip = intent.getBooleanExtra(EXTRA_CONFIRMED_VEHICLE_TRIP, false)
-                flushHardwareStepCounter()
-                repository.setInVehicle(inVehicle, confirmedVehicleTrip = confirmedVehicleTrip)
+                pendingVehicleExitRunnable?.let { mainHandler.removeCallbacks(it) }
+                pendingVehicleExitRunnable = null
                 if (inVehicle) {
+                    // Activate vehicle suppression first so flushed HAL samples drop immediately.
+                    repository.setInVehicle(true, confirmedVehicleTrip = confirmedVehicleTrip)
+                    flushHardwareStepCounter()
                     stepFilter.resetAll()
                     accelerometerFallback.reset()
                     walkTracker.finishWalkIfActive()
                     startActivityUpdates()
-                } else if (!walkTracker.isWalkActive()) {
-                    stopActivityUpdates()
+                } else {
+                    // Flush HAL batch while vehicle suppression is still on, then exit vehicle mode shortly after.
+                    flushHardwareStepCounter()
+                    val exitRunnable = Runnable {
+                        pendingVehicleExitRunnable = null
+                        repository.setInVehicle(false, confirmedVehicleTrip = confirmedVehicleTrip)
+                        if (!walkTracker.isWalkActive()) {
+                            stopActivityUpdates()
+                        }
+                        updateNotification(currentTodaySteps(), force = true)
+                    }
+                    pendingVehicleExitRunnable = exitRunnable
+                    mainHandler.postDelayed(exitRunnable, 280L)
                 }
-                updateNotification(currentTodaySteps())
+                updateNotification(currentTodaySteps(), force = true)
                 return START_STICKY
             }
             ACTION_FLUSH -> {
@@ -404,7 +424,8 @@ class StepCounterService : Service(), SensorEventListener {
     private fun startForegroundCompat(notification: Notification, fromUi: Boolean): Boolean {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val canUseLocationType = hasLocationPermission() && (fromUi || hasBackgroundLocationPermission())
+                val canUseLocationType = hasLocationPermission() &&
+                    (fromUi || hasBackgroundLocationPermission() || hasLocationForegroundType)
                 val serviceType = if (canUseLocationType) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
                 } else {
@@ -412,20 +433,26 @@ class StepCounterService : Service(), SensorEventListener {
                 }
                 try {
                     startForeground(NOTIFICATION_ID, notification, serviceType)
+                    hasLocationForegroundType =
+                        (serviceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION) != 0
                 } catch (_: SecurityException) {
                     startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH)
+                    hasLocationForegroundType = false
                 }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
+                hasLocationForegroundType = hasLocationPermission()
             }
             isForegroundActive = true
             true
         } catch (_: SecurityException) {
             isForegroundActive = false
+            hasLocationForegroundType = false
             stopSelf()
             false
         } catch (_: IllegalStateException) {
             isForegroundActive = false
+            hasLocationForegroundType = false
             stopSelf()
             false
         }
@@ -441,7 +468,8 @@ class StepCounterService : Service(), SensorEventListener {
                     activateImuVerification()
                 }
                 if (repository.isInVehicle(nowMs)) {
-                    stepFilter.resetAll()
+                    // Only clear pending counter backlog so TYPE_STEP_DETECTOR exit cadence stays intact.
+                    stepFilter.clearPendingCounterBuffer()
                     updateNotification(currentTodaySteps())
                     return
                 }
@@ -649,6 +677,13 @@ class StepCounterService : Service(), SensorEventListener {
 
     override fun onDestroy() {
         isServiceRunning = false
+        isForegroundActive = false
+        hasLocationForegroundType = false
+        pendingVehicleExitRunnable = null
+        mainHandler.removeCallbacksAndMessages(null)
+        significantMotionSensor?.let { sensor ->
+            runCatching { sensorManager.cancelTriggerSensor(significantMotionListener, sensor) }
+        }
         if (dayReceiverRegistered) {
             runCatching { unregisterReceiver(dayRolloverReceiver) }
             dayReceiverRegistered = false
@@ -722,13 +757,15 @@ class StepCounterService : Service(), SensorEventListener {
         manager.createNotificationChannel(channel)
     }
 
-    private fun updateNotification(todaySteps: Int) {
+    private fun updateNotification(todaySteps: Int, force: Boolean = false) {
+        if (!isForegroundActive) return
         val nowMs = System.currentTimeMillis()
         val liveWalk = repository.liveWalk.value
         val statusSig = "${repository.isInVehicle()}|${liveWalk.isRecording}|${liveWalk.points.size}"
         val stepDelta = kotlin.math.abs(todaySteps - lastNotificationSteps)
         val elapsedMs = nowMs - lastNotificationAtMs
         if (
+            !force &&
             statusSig == lastNotificationStatusSig &&
             lastNotificationSteps >= 0 &&
             (stepDelta == 0 || (stepDelta < 10 && elapsedMs < 15_000L) || elapsedMs < 4_000L)
@@ -799,11 +836,22 @@ class StepCounterService : Service(), SensorEventListener {
         private const val EXTRA_IN_VEHICLE = "in_vehicle"
         private const val EXTRA_CONFIRMED_VEHICLE_TRIP = "confirmed_vehicle_trip"
 
+        private fun hasActivityRecognitionPermission(context: Context): Boolean {
+            return Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.ACTIVITY_RECOGNITION
+                ) == PackageManager.PERMISSION_GRANTED
+        }
+
         private fun startServiceSafely(
             context: Context,
             intent: Intent,
             foregroundPreferred: Boolean
         ) {
+            if (foregroundPreferred && !hasActivityRecognitionPermission(context)) {
+                return
+            }
             intent.putExtra(EXTRA_FOREGROUND_DISPATCH, foregroundPreferred)
             runCatching {
                 if (foregroundPreferred) {
@@ -815,6 +863,7 @@ class StepCounterService : Service(), SensorEventListener {
         }
 
         fun start(context: Context, fromUi: Boolean = false) {
+            if (!hasActivityRecognitionPermission(context)) return
             val intent = Intent(context, StepCounterService::class.java).apply {
                 putExtra(EXTRA_FROM_UI, fromUi)
             }
@@ -822,6 +871,7 @@ class StepCounterService : Service(), SensorEventListener {
         }
 
         fun tryReviveFromBackground(context: Context) {
+            if (!hasActivityRecognitionPermission(context)) return
             val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
             val batteryExempt = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || batteryExempt) {

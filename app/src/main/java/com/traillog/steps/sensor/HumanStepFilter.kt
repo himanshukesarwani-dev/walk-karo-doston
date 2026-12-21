@@ -547,6 +547,14 @@ class HumanStepFilter {
         return count / (windowMs / 1000.0)
     }
 
+    fun clearPendingCounterBuffer() {
+        pendingCounterSteps = 0
+        pendingStartMs = 0L
+        gaitVerified = false
+        streakStartWallMs = 0L
+        committedInStreak = 0
+    }
+
     fun resetAll() {
         recentStepTimestampsMs.clear()
         recentWallTimestampsMs.clear()

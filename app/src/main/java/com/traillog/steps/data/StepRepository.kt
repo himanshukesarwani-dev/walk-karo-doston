@@ -17,6 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
+import java.util.Locale
 import java.util.UUID
 
 class StepRepository private constructor(context: Context) {
@@ -25,6 +26,7 @@ class StepRepository private constructor(context: Context) {
     private val db = StepDatabaseHelper(appContext)
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val lock = Any()
+    private val realtimePushLock = Any()
     private val realtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val realtimeSyncClient = SupabaseSyncClient()
     @Volatile
@@ -33,6 +35,8 @@ class StepRepository private constructor(context: Context) {
     private var lastRealtimeRoutePushMs: Long = 0L
     @Volatile
     private var trailingPushJob: Job? = null
+    @Volatile
+    private var pendingRealtimeIncludeRoutes: Boolean = false
 
     private val _entries = MutableStateFlow<List<DailyStepEntry>>(emptyList())
     val entries: StateFlow<List<DailyStepEntry>> = _entries.asStateFlow()
@@ -65,27 +69,26 @@ class StepRepository private constructor(context: Context) {
     private var lastVehicleConfirmedMs: Long = 0L
 
     init {
-        autoMergeExistingSameParkWalks()
+        val mergedExisting = autoMergeExistingSameParkWalks()
         refresh()
+        if (mergedExisting) {
+            scheduleRealtimePush(includeRoutes = true)
+        }
     }
 
-    private fun autoMergeExistingSameParkWalks() {
+    private fun autoMergeExistingSameParkWalks(): Boolean {
         var changed = false
         synchronized(lock) {
             val all = db.getAllWalkSessions()
             val groupsToMerge = findSameParkMergeGroups(all)
             for (group in groupsToMerge) {
                 val merged = mergeWalkSessions(group) ?: continue
-                db.updateWalkSession(merged)
-                group.filter { it.id != merged.id }.forEach { redundant ->
-                    db.deleteWalkSession(redundant.id)
-                }
+                val redundantIds = group.filter { it.id != merged.id }.map { it.id }
+                db.replaceMergedWalkSession(merged, redundantIds)
                 changed = true
             }
         }
-        if (changed) {
-            scheduleRealtimePush(includeRoutes = true)
-        }
+        return changed
     }
 
     fun refresh() {
@@ -229,19 +232,27 @@ class StepRepository private constructor(context: Context) {
      * erased permanently when the foreground service was killed by OEM battery savers.
      */
     fun reconcileBackgroundHardwareReading(totalStepsSinceBoot: Float): Int {
-        val addedDelta = consumeRawHardwareDelta(totalStepsSinceBoot)
-        if (addedDelta <= 0) return 0
-        val currentPending = prefs.getInt(KEY_PENDING_BG_STEPS, 0)
-        val (toCommit, remainingPending) = accumulateBackgroundRecoverySteps(
-            currentPending = currentPending,
-            addedDelta = addedDelta
-        )
-        prefs.edit().putInt(KEY_PENDING_BG_STEPS, remainingPending).apply()
-        if (toCommit > 0) {
-            commitVerifiedSteps(toCommit)
-            return toCommit
+        val toCommit = synchronized(lock) {
+            val addedDelta = consumeRawHardwareDelta(totalStepsSinceBoot)
+            if (addedDelta <= 0) return 0
+            val currentPending = prefs.getInt(KEY_PENDING_BG_STEPS, 0)
+            val (readySteps, remainingPending) = accumulateBackgroundRecoverySteps(
+                currentPending = currentPending,
+                addedDelta = addedDelta
+            )
+            prefs.edit().putInt(KEY_PENDING_BG_STEPS, remainingPending).apply()
+            if (readySteps > 0) {
+                val today = LocalDate.now().toString()
+                db.incrementStepsForDate(today, readySteps)
+                _entries.value = db.getAllEntries()
+            }
+            readySteps
         }
-        return 0
+        if (toCommit > 0) {
+            TrailLogWidgetProvider.requestUpdate(appContext)
+            scheduleRealtimePush()
+        }
+        return toCommit
     }
 
     fun pushCurrentSnapshotAsync() {
@@ -251,24 +262,35 @@ class StepRepository private constructor(context: Context) {
     private fun scheduleRealtimePush(includeRoutes: Boolean = false) {
         val cfg = _cloudConfig.value
         if (!cfg.isConfigured) return
-        val now = System.currentTimeMillis()
-        val elapsed = now - lastRealtimePushMs
-        if (elapsed >= REALTIME_PUSH_MIN_INTERVAL_MS) {
-            lastRealtimePushMs = now
-            val pushRoutes = includeRoutes || (now - lastRealtimeRoutePushMs >= REALTIME_ROUTE_PUSH_INTERVAL_MS)
-            if (pushRoutes) lastRealtimeRoutePushMs = now
-            trailingPushJob?.cancel()
-            realtimeScope.launch { pushTodayToCloudWithRetry(cfg, syncRoutes = pushRoutes) }
-        } else if (trailingPushJob?.isActive != true) {
-            val waitMs = REALTIME_PUSH_MIN_INTERVAL_MS - elapsed
-            val shouldSyncRoutes = includeRoutes
-            trailingPushJob = realtimeScope.launch {
-                delay(waitMs)
-                val ts = System.currentTimeMillis()
-                lastRealtimePushMs = ts
-                val pushRoutes = shouldSyncRoutes || (ts - lastRealtimeRoutePushMs >= REALTIME_ROUTE_PUSH_INTERVAL_MS)
-                if (pushRoutes) lastRealtimeRoutePushMs = ts
-                pushTodayToCloudWithRetry(_cloudConfig.value, syncRoutes = pushRoutes)
+        synchronized(realtimePushLock) {
+            val now = System.currentTimeMillis()
+            val elapsed = now - lastRealtimePushMs
+            if (elapsed >= REALTIME_PUSH_MIN_INTERVAL_MS && trailingPushJob?.isActive != true) {
+                lastRealtimePushMs = now
+                val pushRoutes = includeRoutes ||
+                    pendingRealtimeIncludeRoutes ||
+                    (now - lastRealtimeRoutePushMs >= REALTIME_ROUTE_PUSH_INTERVAL_MS)
+                pendingRealtimeIncludeRoutes = false
+                if (pushRoutes) lastRealtimeRoutePushMs = now
+                realtimeScope.launch { pushTodayToCloudWithRetry(cfg, syncRoutes = pushRoutes) }
+            } else {
+                pendingRealtimeIncludeRoutes = pendingRealtimeIncludeRoutes || includeRoutes
+                if (trailingPushJob?.isActive != true) {
+                    val waitMs = (REALTIME_PUSH_MIN_INTERVAL_MS - elapsed).coerceAtLeast(250L)
+                    trailingPushJob = realtimeScope.launch {
+                        delay(waitMs)
+                        val pushRoutes = synchronized(realtimePushLock) {
+                            val ts = System.currentTimeMillis()
+                            lastRealtimePushMs = ts
+                            val shouldPush = pendingRealtimeIncludeRoutes ||
+                                (ts - lastRealtimeRoutePushMs >= REALTIME_ROUTE_PUSH_INTERVAL_MS)
+                            pendingRealtimeIncludeRoutes = false
+                            if (shouldPush) lastRealtimeRoutePushMs = ts
+                            shouldPush
+                        }
+                        pushTodayToCloudWithRetry(_cloudConfig.value, syncRoutes = pushRoutes)
+                    }
+                }
             }
         }
     }
@@ -301,9 +323,7 @@ class StepRepository private constructor(context: Context) {
             todayWalks = todayWalks,
             liveWalk = liveSnapshot,
             syncRoutes = syncRoutes
-        ).onSuccess {
-            markCloudSynced()
-        }
+        )
     }
 
     fun currentCloudSyncFingerprint(): String {
@@ -386,10 +406,8 @@ class StepRepository private constructor(context: Context) {
             if (dayWalks.size >= 2) {
                 val merged = mergeWalkSessions(dayWalks)
                 if (merged != null) {
-                    db.updateWalkSession(merged)
-                    dayWalks.filter { it.id != merged.id }.forEach { redundant ->
-                        db.deleteWalkSession(redundant.id)
-                    }
+                    val redundantIds = dayWalks.filter { it.id != merged.id }.map { it.id }
+                    db.replaceMergedWalkSession(merged, redundantIds)
                     _walks.value = db.getAllWalkSessions()
                     didMerge = true
                 }
@@ -491,73 +509,92 @@ class StepRepository private constructor(context: Context) {
 
         var entryCount = 0
         var walkCount = 0
+        val importedName = root.optString("athleteName", "").trim()
+        val importedDeviceId = root.optString("deviceId", "").trim()
+        val validImportedDeviceId = importedDeviceId.takeIf { rawId ->
+            rawId.isNotBlank() && runCatching { UUID.fromString(rawId) }.isSuccess
+        }
+        if (importedName.isNotBlank() || validImportedDeviceId != null) {
+            val edit = prefs.edit()
+            if (importedName.isNotBlank()) edit.putString(KEY_ATHLETE_NAME, importedName)
+            if (validImportedDeviceId != null) edit.putString(KEY_DEVICE_ID, validImportedDeviceId)
+            edit.apply()
+            _cloudConfig.value = _cloudConfig.value.copy(
+                athleteName = importedName.ifBlank { _cloudConfig.value.athleteName },
+                deviceId = validImportedDeviceId ?: _cloudConfig.value.deviceId
+            )
+        }
 
         synchronized(lock) {
-            val entriesArr = root.optJSONArray("entries") ?: JSONArray()
-            for (i in 0 until entriesArr.length()) {
-                val obj = entriesArr.getJSONObject(i)
-                val date = obj.optString("date").trim()
-                if (date.isBlank()) continue
-                db.mergeImportedEntry(
-                    DailyStepEntry(
-                        date = date,
-                        steps = obj.optInt("steps", 0),
-                        note = obj.optString("note", ""),
-                        tag = WalkTag.fromLabel(obj.optString("tag", "")),
-                        updatedAt = obj.optString("updatedAt", Instant.now().toString())
+            db.runInTransaction {
+                val entriesArr = root.optJSONArray("entries") ?: JSONArray()
+                for (i in 0 until entriesArr.length()) {
+                    val obj = entriesArr.getJSONObject(i)
+                    val date = obj.optString("date").trim()
+                    if (date.isBlank() || runCatching { LocalDate.parse(date) }.isFailure) continue
+                    db.mergeImportedEntry(
+                        DailyStepEntry(
+                            date = date,
+                            steps = obj.optInt("steps", 0),
+                            note = obj.optString("note", ""),
+                            tag = WalkTag.fromLabel(obj.optString("tag", "")),
+                            updatedAt = obj.optString("updatedAt", Instant.now().toString())
+                        )
                     )
-                )
-                entryCount++
-            }
+                    entryCount++
+                }
 
-            val walksArr = root.optJSONArray("walks") ?: JSONArray()
-            for (i in 0 until walksArr.length()) {
-                val obj = walksArr.getJSONObject(i)
-                val startMs = obj.optLong("startTimeMs", 0L)
-                val endMs = obj.optLong("endTimeMs", 0L)
-                if (startMs <= 0L || db.hasWalkSession(startMs, endMs)) continue
-                val ptsArr = obj.optJSONArray("points") ?: JSONArray()
-                val pts = buildList {
-                    for (j in 0 until ptsArr.length()) {
-                        val p = ptsArr.getJSONObject(j)
-                        add(
-                            RoutePoint(
-                                lat = p.getDouble("lat"),
-                                lng = p.getDouble("lng"),
-                                timestampMs = p.optLong("timestampMs", startMs)
+                val walksArr = root.optJSONArray("walks") ?: JSONArray()
+                for (i in 0 until walksArr.length()) {
+                    val obj = walksArr.getJSONObject(i)
+                    val startMs = obj.optLong("startTimeMs", 0L)
+                    val endMs = obj.optLong("endTimeMs", 0L)
+                    if (startMs <= 0L || db.hasWalkSession(startMs, endMs)) continue
+                    val ptsArr = obj.optJSONArray("points") ?: JSONArray()
+                    val pts = buildList {
+                        for (j in 0 until ptsArr.length()) {
+                            val p = ptsArr.getJSONObject(j)
+                            add(
+                                RoutePoint(
+                                    lat = p.getDouble("lat"),
+                                    lng = p.getDouble("lng"),
+                                    timestampMs = p.optLong("timestampMs", startMs)
+                                )
                             )
-                        )
+                        }
                     }
-                }
-                val breaksArr = obj.optJSONArray("breaks") ?: JSONArray()
-                val importedBreaks = buildList {
-                    for (j in 0 until breaksArr.length()) {
-                        val b = breaksArr.getJSONObject(j)
-                        val lat = b.optDouble("lat", Double.NaN).takeIf { !it.isNaN() }
-                        val lng = b.optDouble("lng", Double.NaN).takeIf { !it.isNaN() }
-                        add(
-                            WalkBreak(
-                                startTimeMs = b.optLong("startTimeMs", startMs),
-                                endTimeMs = b.optLong("endTimeMs", startMs),
-                                lat = lat,
-                                lng = lng
+                    val breaksArr = obj.optJSONArray("breaks") ?: JSONArray()
+                    val importedBreaks = buildList {
+                        for (j in 0 until breaksArr.length()) {
+                            val b = breaksArr.getJSONObject(j)
+                            val lat = b.optDouble("lat", Double.NaN).takeIf { !it.isNaN() }
+                            val lng = b.optDouble("lng", Double.NaN).takeIf { !it.isNaN() }
+                            add(
+                                WalkBreak(
+                                    startTimeMs = b.optLong("startTimeMs", startMs),
+                                    endTimeMs = b.optLong("endTimeMs", startMs),
+                                    lat = lat,
+                                    lng = lng
+                                )
                             )
-                        )
+                        }
                     }
-                }
-                db.insertWalkSession(
-                    WalkSession(
-                        date = obj.optString("date"),
-                        title = obj.optString("title", "Walk"),
-                        startTimeMs = startMs,
-                        endTimeMs = endMs,
-                        steps = obj.optInt("steps", 0),
-                        distanceMeters = obj.optDouble("distanceMeters", 0.0),
-                        points = pts,
-                        breaks = importedBreaks
+                    val walkDate = obj.optString("date").trim()
+                    if (runCatching { LocalDate.parse(walkDate) }.isFailure) continue
+                    db.insertWalkSession(
+                        WalkSession(
+                            date = walkDate,
+                            title = obj.optString("title", "Walk"),
+                            startTimeMs = startMs,
+                            endTimeMs = endMs,
+                            steps = obj.optInt("steps", 0),
+                            distanceMeters = obj.optDouble("distanceMeters", 0.0),
+                            points = pts,
+                            breaks = importedBreaks
+                        )
                     )
-                )
-                walkCount++
+                    walkCount++
+                }
             }
 
             _entries.value = db.getAllEntries()
@@ -576,7 +613,7 @@ class StepRepository private constructor(context: Context) {
         for (e in list) {
             val met = if (e.steps >= goal) "yes" else "no"
             val dayWalks = walksByDate[e.date].orEmpty()
-            val mappedKm = "%.2f".format(dayWalks.sumOf { it.distanceMeters } / 1000.0)
+            val mappedKm = String.format(Locale.US, "%.2f", dayWalks.sumOf { it.distanceMeters } / 1000.0)
             sb.append(e.date).append(',')
                 .append(e.steps).append(',')
                 .append(goal).append(',')
@@ -592,8 +629,11 @@ class StepRepository private constructor(context: Context) {
 
     fun exportJson(): String {
         val root = JSONObject().apply {
+            val cfg = _cloudConfig.value
             put("exportedAt", Instant.now().toString())
             put("dailyGoal", _dailyGoal.value)
+            put("athleteName", cfg.athleteName)
+            put("deviceId", cfg.deviceId)
             val arr = JSONArray()
             for (e in _entries.value) {
                 arr.put(
@@ -802,13 +842,20 @@ class StepRepository private constructor(context: Context) {
                 endMs = maxOf(endMs, cur.endTimeMs)
             }
 
+            val sortedPoints = combinedPoints
+                .sortedBy { it.timestampMs }
+                .distinctBy { Triple(it.timestampMs, it.lat, it.lng) }
+            val sortedBreaks = combinedBreaks
+                .sortedBy { it.startTimeMs }
+                .distinctBy { it.startTimeMs to it.endTimeMs }
+
             return primary.copy(
                 startTimeMs = primary.startTimeMs,
                 endTimeMs = maxOf(primary.startTimeMs, endMs),
                 steps = totalSteps,
                 distanceMeters = totalDist,
-                points = combinedPoints,
-                breaks = combinedBreaks
+                points = sortedPoints,
+                breaks = sortedBreaks
             )
         }
 

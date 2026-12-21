@@ -12,6 +12,7 @@ import com.traillog.steps.data.SocialGroup
 import com.traillog.steps.data.StepMetricsCalculator
 import com.traillog.steps.data.StepRepository
 import com.traillog.steps.data.SupabaseSyncClient
+import com.traillog.steps.data.WalkBreak
 import com.traillog.steps.data.WalkSession
 import com.traillog.steps.data.WalkTag
 import com.traillog.steps.sensor.AccelerometerStepDetector
@@ -685,7 +686,7 @@ class TrackingAccuracyTest {
         val decSummary = com.traillog.steps.ui.screens.computeMonthGoalSummary(dec, entries, 8000, today)
         assertEquals(17, decSummary.elapsedDays)
         assertEquals(10, decSummary.goalsHit)
-        assertEquals(7, decSummary.goalsMissed)
+        assertEquals(6, decSummary.goalsMissed)
 
         val nov = java.time.YearMonth.of(2026, 11)
         val novSummary = com.traillog.steps.ui.screens.computeMonthGoalSummary(nov, emptyMap(), 8000, today)
@@ -1358,5 +1359,117 @@ class TrackingAccuracyTest {
         assertEquals(1485, merged.steps)
         assertEquals(1579.2, merged.distanceMeters, 0.01)
         assertEquals(4, merged.points.size)
+    }
+
+    @Test
+    fun encodeBreaksOmitsNullAndNaNCoordinatesWithoutWritingNaN() {
+        val rawBreaks = listOf(
+            WalkBreak(startTimeMs = 1_000L, endTimeMs = 601_000L, lat = null, lng = null),
+            WalkBreak(startTimeMs = 700_000L, endTimeMs = 800_000L, lat = Double.NaN, lng = 81.85),
+            WalkBreak(startTimeMs = 900_000L, endTimeMs = 1_200_000L, lat = 25.4312, lng = 81.8591)
+        )
+        val encoded = com.traillog.steps.data.StepDatabaseHelper.encodeBreaks(rawBreaks)
+        assertFalse(encoded.contains("NaN"))
+        assertEquals(
+            "[[1000,601000],[700000,800000],[900000,1200000,25.4312,81.8591]]",
+            encoded
+        )
+    }
+
+    @Test
+    fun computeMappedMetersTodayReplacesResumedBaseWalkInsteadOfDoubleCounting() {
+        val baseWalk = WalkSession(
+            id = 5L,
+            date = "2026-12-20",
+            title = "Evening Walk",
+            startTimeMs = 1_000L,
+            endTimeMs = 2_000L,
+            steps = 500,
+            distanceMeters = 400.0,
+            points = emptyList()
+        )
+        val otherWalk = WalkSession(
+            id = 4L,
+            date = "2026-12-20",
+            title = "Morning Walk",
+            startTimeMs = 500L,
+            endTimeMs = 800L,
+            steps = 300,
+            distanceMeters = 250.0,
+            points = emptyList()
+        )
+        val liveResumed = LiveWalkSnapshot(
+            isRecording = true,
+            resumingWalkId = 5L,
+            steps = 900,
+            distanceMeters = 720.0
+        )
+        val total = StepMetricsCalculator.computeMappedMetersToday(
+            todayWalks = listOf(baseWalk, otherWalk),
+            liveWalk = liveResumed
+        )
+        assertEquals(970.0, total, 0.01)
+    }
+
+    @Test
+    fun extractInviteCodeHandlesFragmentsTrailingSlashesAndShareCopy() {
+        assertEquals(
+            "AB12CD",
+            SupabaseSyncClient.extractInviteCode("https://walkkaro.app/join/ab12cd#invite")
+        )
+        assertEquals(
+            "XY98ZW",
+            SupabaseSyncClient.extractInviteCode("https://walkkaro.app/join/xy98zw/?ref=wa#top")
+        )
+        assertEquals(
+            "PQ34RS",
+            SupabaseSyncClient.extractInviteCode("traillog://join?code=pq34rs#done")
+        )
+        val shareCopy = SupabaseSyncClient.buildShareText(
+            SocialGroup(id = "g1", name = "Morning Crew", inviteCode = "Q7K9M2", memberCount = 2)
+        )
+        assertEquals("Q7K9M2", SupabaseSyncClient.extractInviteCode(shareCopy))
+    }
+
+    @Test
+    fun monthGoalSummaryExcludesIncompleteTodayFromMissedGoals() {
+        val today = LocalDate.of(2026, 12, 17)
+        val month = java.time.YearMonth.of(2026, 12)
+        val entries = (1..16).associate { day ->
+            val date = LocalDate.of(2026, 12, day).toString()
+            val steps = if (day == 15) 9_200 else 3_000
+            date to DailyStepEntry(date, steps, "", WalkTag.NONE, "")
+        } + ("2026-12-17" to DailyStepEntry("2026-12-17", 1_200, "", WalkTag.NONE, ""))
+
+        val inProgress = com.traillog.steps.ui.screens.computeMonthGoalSummary(
+            month = month,
+            entryMap = entries,
+            dailyGoal = 8_000,
+            today = today
+        )
+        assertEquals(1, inProgress.goalsHit)
+        assertEquals(15, inProgress.goalsMissed)
+
+        val hitToday = entries + ("2026-12-17" to DailyStepEntry("2026-12-17", 8_400, "", WalkTag.NONE, ""))
+        val completed = com.traillog.steps.ui.screens.computeMonthGoalSummary(
+            month = month,
+            entryMap = hitToday,
+            dailyGoal = 8_000,
+            today = today
+        )
+        assertEquals(2, completed.goalsHit)
+        assertEquals(15, completed.goalsMissed)
+    }
+
+    @Test
+    fun mergeWalkSessionsSortsPointsChronologicallyAndDeduplicatesBoundaryPoints() {
+        val p1 = RoutePoint(25.4291, 81.8568, 1_000L, 5f)
+        val p2 = RoutePoint(25.4293, 81.8570, 5_000L, 5f)
+        val p3 = RoutePoint(25.4295, 81.8572, 9_000L, 5f)
+        val w1 = WalkSession(1L, "2026-12-20", "Walk", 1_000L, 5_000L, 200, 150.0, listOf(p2, p1))
+        val w2 = WalkSession(2L, "2026-12-20", "Walk", 6_000L, 9_000L, 250, 190.0, listOf(p2, p3))
+
+        val merged = StepRepository.mergeWalkSessions(listOf(w2, w1))!!
+        assertEquals(listOf(1_000L, 5_000L, 9_000L), merged.points.map { it.timestampMs })
     }
 }

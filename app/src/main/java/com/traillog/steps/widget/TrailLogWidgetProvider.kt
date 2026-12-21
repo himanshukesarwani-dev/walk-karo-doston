@@ -44,8 +44,14 @@ class TrailLogWidgetProvider : AppWidgetProvider() {
             val prefs = context.getSharedPreferences("traillog_prefs", Context.MODE_PRIVATE)
             val goal = prefs.getInt("daily_goal", 8000).coerceAtLeast(1)
             val db = StepDatabaseHelper(context.applicationContext)
-            val entries = db.getAllEntries()
-            val walks = db.getAllWalkSessions()
+            val entries: List<com.traillog.steps.data.DailyStepEntry>
+            val walks: List<com.traillog.steps.data.WalkSession>
+            try {
+                entries = db.getAllEntries()
+                walks = db.getAllWalkSessions()
+            } finally {
+                db.close()
+            }
 
             val today = LocalDate.now()
             val todayKey = today.toString()

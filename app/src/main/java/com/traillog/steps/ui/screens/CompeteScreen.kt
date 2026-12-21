@@ -335,9 +335,14 @@ fun CompeteScreen(
             pageCount = { groups.size }
         )
 
-        LaunchedEffect(roomPagerState.settledPage, groups) {
+        LaunchedEffect(roomPagerState.settledPage, roomPagerState.isScrollInProgress, groups) {
             val target = groups.getOrNull(roomPagerState.settledPage)
-            if (target != null && target.id != selectedGroup?.id) {
+            if (!roomPagerState.isScrollInProgress &&
+                roomPagerState.settledPage == roomPagerState.currentPage &&
+                target != null &&
+                target.id != selectedGroup?.id &&
+                groups.none { it.id == selectedGroup?.id && roomPagerState.settledPage != groups.indexOf(it) }
+            ) {
                 onSelectGroup(target)
             }
         }

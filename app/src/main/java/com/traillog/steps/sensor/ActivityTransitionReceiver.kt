@@ -30,17 +30,22 @@ class ActivityTransitionReceiver : BroadcastReceiver() {
     }
 
     private fun handleTransitionResult(context: Context, result: ActivityTransitionResult) {
+        var vehicleEnter = false
+        var vehicleExit = false
+        var walkEnter = false
+        var walkExit = false
+        var stillEnter = false
+
         for (event in result.transitionEvents) {
             val isVehicle = event.activityType == DetectedActivity.IN_VEHICLE ||
                 event.activityType == DetectedActivity.ON_BICYCLE
 
             if (isVehicle) {
-                val entering = event.transitionType == ActivityTransition.ACTIVITY_TRANSITION_ENTER
-                StepCounterService.notifyVehicleState(
-                    context = context,
-                    inVehicle = entering,
-                    confirmedVehicleTrip = entering
-                )
+                if (event.transitionType == ActivityTransition.ACTIVITY_TRANSITION_ENTER) {
+                    vehicleEnter = true
+                } else if (event.transitionType == ActivityTransition.ACTIVITY_TRANSITION_EXIT) {
+                    vehicleExit = true
+                }
                 continue
             }
 
@@ -49,18 +54,37 @@ class ActivityTransitionReceiver : BroadcastReceiver() {
                 event.activityType == DetectedActivity.RUNNING
 
             if (isWalkActivity && event.transitionType == ActivityTransition.ACTIVITY_TRANSITION_ENTER) {
+                walkEnter = true
+            } else if (isWalkActivity && event.transitionType == ActivityTransition.ACTIVITY_TRANSITION_EXIT) {
+                walkExit = true
+            } else if (
+                event.activityType == DetectedActivity.STILL &&
+                event.transitionType == ActivityTransition.ACTIVITY_TRANSITION_ENTER
+            ) {
+                stillEnter = true
+            }
+        }
+
+        // Prioritize confirmed vehicle transitions above concurrent STILL events in the same batch.
+        when {
+            vehicleEnter -> {
+                StepCounterService.notifyVehicleState(
+                    context = context,
+                    inVehicle = true,
+                    confirmedVehicleTrip = true
+                )
+            }
+            walkEnter -> {
                 StepCounterService.notifyVehicleState(context, inVehicle = false)
                 StepCounterService.notifyWalkTransition(context, started = true)
-            } else if (
-                (isWalkActivity && event.transitionType == ActivityTransition.ACTIVITY_TRANSITION_EXIT) ||
-                (event.activityType == DetectedActivity.STILL &&
-                    event.transitionType == ActivityTransition.ACTIVITY_TRANSITION_ENTER)
-            ) {
-                if (event.activityType == DetectedActivity.STILL) {
-                    StepCounterService.notifyVehicleState(context, inVehicle = false)
-                }
-                StepCounterService.notifyWalkTransition(context, started = false)
             }
+            vehicleExit -> {
+                StepCounterService.notifyVehicleState(context, inVehicle = false)
+            }
+        }
+
+        if (!walkEnter && (walkExit || stillEnter)) {
+            StepCounterService.notifyWalkTransition(context, started = false)
         }
     }
 
@@ -88,7 +112,7 @@ class ActivityTransitionReceiver : BroadcastReceiver() {
                 StepCounterService.notifyVehicleState(context, inVehicle = false)
             }
             stillConf >= 80 && vehicleConf < 25 -> {
-                StepCounterService.notifyVehicleState(context, inVehicle = false)
+                // Red light / traffic stop reports high STILL confidence; end walk without prematurely clearing vehicle suppression.
                 StepCounterService.notifyWalkTransition(context, started = false)
             }
         }

@@ -10,6 +10,8 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -93,6 +95,28 @@ class AppUpdateManager(context: Context) {
         }
     }
 
+    fun getCachedReadyUpdate(): AppUpdateUiState.ReadyToInstall? {
+        cleanupStaleUpdatesIfInstalled()
+        val existingApk = File(updatesDir(), UPDATE_APK_FILENAME)
+        if (!existingApk.exists() || existingApk.length() <= 100_000L) return null
+        val cachedTag = prefs.getString(KEY_CACHED_UPDATE_TAG, "").orEmpty()
+        val cachedName = prefs.getString(KEY_CACHED_UPDATE_NAME, "").orEmpty()
+        val cachedSha = prefs.getString(KEY_CACHED_UPDATE_SHA, "").orEmpty()
+        val expectedSha = cachedSha.ifBlank { computeFileSha256Hex(existingApk) }
+        return AppUpdateUiState.ReadyToInstall(
+            info = ReleaseUpdateInfo(
+                tagName = cachedTag.ifBlank { currentInstalledVersionLabel() },
+                releaseName = cachedName.ifBlank { "Latest Update" },
+                downloadUrl = "",
+                htmlUrl = "",
+                assetSizeBytes = existingApk.length(),
+                sha256Hex = expectedSha,
+                updatedAt = ""
+            ),
+            apkPath = existingApk.absolutePath
+        )
+    }
+
     suspend fun checkForUpdate(): Result<AppUpdateUiState> = withContext(Dispatchers.IO) {
         runCatching {
             prefs.edit().putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis()).apply()
@@ -120,12 +144,16 @@ class AppUpdateManager(context: Context) {
                 return@runCatching AppUpdateUiState.UpToDate(currentInstalledVersionLabel())
             }
 
-            // If exact APK is already downloaded and SHA-256 verified, skip re-downloading
+            // If exact APK is already downloaded and SHA-256 (or asset size) verified, skip re-downloading
             val existingApk = File(updatesDir(), UPDATE_APK_FILENAME)
             if (existingApk.exists() && existingApk.length() > 100_000L) {
                 val existingSha = computeFileSha256Hex(existingApk)
-                val shaMatches = release.sha256Hex.isEmpty() || existingSha == release.sha256Hex
-                if (shaMatches) {
+                val cachedShaMatches = release.sha256Hex.isNotEmpty() && existingSha == release.sha256Hex
+                val sizeAndTagMatch = release.sha256Hex.isEmpty() &&
+                    release.assetSizeBytes > 0L &&
+                    existingApk.length() == release.assetSizeBytes &&
+                    prefs.getString(KEY_CACHED_UPDATE_TAG, "") == release.tagName
+                if (cachedShaMatches || sizeAndTagMatch) {
                     return@runCatching AppUpdateUiState.ReadyToInstall(release, existingApk.absolutePath)
                 }
             }
@@ -138,66 +166,80 @@ class AppUpdateManager(context: Context) {
         info: ReleaseUpdateInfo,
         onProgress: (Int) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val dir = updatesDir()
-            if (!dir.exists()) dir.mkdirs()
-            val partFile = File(dir, "$UPDATE_APK_FILENAME.part")
-            val finalFile = File(dir, UPDATE_APK_FILENAME)
+        downloadMutex.withLock {
+            runCatching {
+                val dir = updatesDir()
+                if (!dir.exists()) dir.mkdirs()
+                val partFile = File(dir, "$UPDATE_APK_FILENAME.part")
+                val finalFile = File(dir, UPDATE_APK_FILENAME)
 
-            if (finalFile.exists() && info.sha256Hex.isNotEmpty()) {
-                val existingSha = computeFileSha256Hex(finalFile)
-                if (existingSha == info.sha256Hex) {
-                    onProgress(100)
-                    return@runCatching finalFile
+                if (finalFile.exists() && info.sha256Hex.isNotEmpty()) {
+                    val existingSha = computeFileSha256Hex(finalFile)
+                    if (existingSha == info.sha256Hex) {
+                        onProgress(100)
+                        return@runCatching finalFile
+                    }
                 }
-            }
 
-            val conn = (URL(info.downloadUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                setRequestProperty("User-Agent", USER_AGENT)
-            }
-            try {
-                val code = conn.responseCode
-                check(code in 200..299) { "Download failed (HTTP $code)" }
-                val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: info.assetSizeBytes
-                val digest = MessageDigest.getInstance("SHA-256")
-                val buffer = ByteArray(16 * 1024)
-                var downloaded = 0L
-                var lastReportedPct = -1
+                val conn = (URL(info.downloadUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    setRequestProperty("User-Agent", USER_AGENT)
+                }
+                var renamed = false
+                try {
+                    val code = conn.responseCode
+                    check(code in 200..299) { "Download failed (HTTP $code)" }
+                    val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: info.assetSizeBytes
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val buffer = ByteArray(16 * 1024)
+                    var downloaded = 0L
+                    var lastReportedPct = -1
 
-                conn.inputStream.use { input ->
-                    FileOutputStream(partFile).use { output ->
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            downloaded += read
-                            if (totalBytes > 0L) {
-                                val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                                if (pct != lastReportedPct) {
-                                    lastReportedPct = pct
-                                    onProgress(pct)
+                    conn.inputStream.use { input ->
+                        FileOutputStream(partFile).use { output ->
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
+                                digest.update(buffer, 0, read)
+                                downloaded += read
+                                if (totalBytes > 0L) {
+                                    val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                    if (pct != lastReportedPct) {
+                                        lastReportedPct = pct
+                                        onProgress(pct)
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                if (info.sha256Hex.isNotEmpty() && actualSha != info.sha256Hex) {
-                    partFile.delete()
-                    error("Downloaded APK verification failed. Please retry.")
-                }
+                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (info.sha256Hex.isNotEmpty() && actualSha != info.sha256Hex) {
+                        error("Downloaded APK verification failed. Please retry.")
+                    }
+                    if (info.sha256Hex.isEmpty() && info.assetSizeBytes > 0L && downloaded != info.assetSizeBytes) {
+                        error("Incomplete APK download. Please retry.")
+                    }
 
-                if (finalFile.exists()) finalFile.delete()
-                check(partFile.renameTo(finalFile)) { "Could not prepare downloaded APK." }
-                onProgress(100)
-                finalFile
-            } finally {
-                conn.disconnect()
+                    if (finalFile.exists()) finalFile.delete()
+                    check(partFile.renameTo(finalFile)) { "Could not prepare downloaded APK." }
+                    renamed = true
+                    prefs.edit()
+                        .putString(KEY_CACHED_UPDATE_TAG, info.tagName)
+                        .putString(KEY_CACHED_UPDATE_NAME, info.releaseName)
+                        .putString(KEY_CACHED_UPDATE_SHA, info.sha256Hex.ifBlank { actualSha })
+                        .apply()
+                    onProgress(100)
+                    finalFile
+                } finally {
+                    conn.disconnect()
+                    if (!renamed) {
+                        runCatching { partFile.delete() }
+                    }
+                }
             }
         }
     }
@@ -324,6 +366,10 @@ class AppUpdateManager(context: Context) {
         private const val KEY_TRIGGERED_DIGEST = "last_triggered_update_digest"
         private const val KEY_TRIGGERED_AT_MS = "last_triggered_update_at_ms"
         private const val KEY_NOTIFIED_UPDATE_KEY = "last_notified_update_key"
+        private const val KEY_CACHED_UPDATE_TAG = "cached_update_tag"
+        private const val KEY_CACHED_UPDATE_NAME = "cached_update_name"
+        private const val KEY_CACHED_UPDATE_SHA = "cached_update_sha"
+        private val downloadMutex = Mutex()
         const val EXTRA_INSTALL_READY_UPDATE = "apply_ready_update"
         private const val AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
         private const val LATEST_RELEASE_API =

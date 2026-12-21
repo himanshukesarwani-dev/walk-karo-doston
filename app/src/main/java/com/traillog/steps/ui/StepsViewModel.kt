@@ -135,9 +135,12 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var realtimePollingJob: Job? = null
+    private var refreshSocialJob: Job? = null
 
     init {
-        updateManager.cleanupStaleUpdatesIfInstalled()
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            updateManager.cleanupStaleUpdatesIfInstalled()
+        }
         viewModelScope.launch {
             repository.entries.collect { currentEntries ->
                 rehydrateCachedOwnRows(currentEntries, repository.walks.value, repository.liveWalk.value)
@@ -280,7 +283,12 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
     fun requestInstallFromNotification() {
         _pendingUpdateInstallPrompt.value = true
         if (_appUpdateState.value !is AppUpdateUiState.ReadyToInstall) {
-            checkForAppUpdatesIfNeeded(force = true)
+            val cached = updateManager.getCachedReadyUpdate()
+            if (cached != null) {
+                _appUpdateState.value = cached
+            } else {
+                checkForAppUpdatesIfNeeded(force = true)
+            }
         }
     }
 
@@ -308,8 +316,12 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
     fun buildJsonExport(): String = repository.exportJson()
 
     fun importJsonBackup(rawJson: String, onDone: (Result<Pair<Int, Int>>) -> Unit) {
-        val result = repository.importJson(rawJson)
-        onDone(result)
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                repository.importJson(rawJson)
+            }
+            onDone(result)
+        }
     }
 
     fun handleDeepLinkInvite(rawUrlOrCode: String) {
@@ -347,7 +359,8 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshSocial(syncStepsFirst: Boolean = true) {
         val cfg = repository.cloudConfig.value
         if (!cfg.isConfigured) return
-        viewModelScope.launch {
+        if (refreshSocialJob?.isActive == true) return
+        refreshSocialJob = viewModelScope.launch {
             _syncBusy.value = true
             _syncError.value = null
             if (syncStepsFirst) {
@@ -385,6 +398,7 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
         realtimePollingJob = viewModelScope.launch {
             var pollTick = 0
             var lastPushedSig = ""
+            var lastPushedRouteSig = ""
             while (isActive) {
                 val cfg = repository.cloudConfig.value
                 val group = _selectedGroup.value
@@ -393,10 +407,12 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
                     val todaySteps = repository.entries.value.firstOrNull { it.date == today }?.steps ?: 0
                     val todayWalks = repository.walks.value.filter { it.date == today }
                     val live = repository.liveWalk.value
-                    val todayMeters = todayWalks.sumOf { it.distanceMeters } +
-                        if (live.isRecording && live.resumingWalkId <= 0L) live.distanceMeters else 0.0
-                    val currentSig = "$today|$todaySteps|${todayMeters.toInt()}|${todayWalks.size}|${live.isRecording}|${live.points.size}"
+                    val todayMeters = StepMetricsCalculator.computeMappedMetersToday(todayWalks, live)
+                    val routeSig = "${todayWalks.size}|${live.isRecording}|${live.points.size}|${live.resumingWalkId}"
+                    val currentSig = "$today|$todaySteps|${todayMeters.toInt()}|$routeSig"
+                    val routeChanged = routeSig != lastPushedRouteSig
                     if (currentSig != lastPushedSig || pollTick == 0) {
+                        val shouldSyncRoutes = (pollTick % 2 == 0) || routeChanged
                         syncClient.syncTodayRealtime(
                             config = cfg,
                             todayDate = today,
@@ -404,29 +420,39 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
                             todayMappedMeters = todayMeters,
                             todayWalks = todayWalks,
                             liveWalk = live,
-                            syncRoutes = (pollTick % 2 == 0)
+                            syncRoutes = shouldSyncRoutes
                         ).onSuccess {
                             lastPushedSig = currentSig
+                            if (shouldSyncRoutes) {
+                                lastPushedRouteSig = routeSig
+                            }
                         }
                     }
                     if (pollTick % 6 == 0) {
                         syncClient.fetchMyGroups(cfg).onSuccess { list ->
                             _groups.value = list
+                            val selId = _selectedGroup.value?.id
+                            if (selId != null && list.none { it.id == selId }) {
+                                _selectedGroup.value = list.firstOrNull()
+                            } else if (selId == null && list.isNotEmpty()) {
+                                _selectedGroup.value = list.first()
+                            }
                         }
                     }
-                    if (group != null) {
-                        loadLeaderboardForGroup(cfg, group.id, _leaderboardPeriod.value)
+                    val currentGroup = _selectedGroup.value ?: group
+                    if (currentGroup != null) {
+                        loadLeaderboardForGroup(cfg, currentGroup.id, _leaderboardPeriod.value)
                         if (pollTick % 3 == 0) {
-                            _groups.value.filter { it.id != group.id }.forEach { other ->
+                            _groups.value.filter { it.id != currentGroup.id }.forEach { other ->
                                 loadLeaderboardForGroup(cfg, other.id, _leaderboardPeriod.value)
                             }
                         }
                         val member = _selectedMemberEntry.value
                         if (member != null && pollTick % 2 == 0) {
-                            refreshMemberRoutesInternal(cfg, group.id, member, _leaderboardPeriod.value)
+                            refreshMemberRoutesInternal(cfg, currentGroup.id, member, _leaderboardPeriod.value)
                         }
                         if (_roomMapOpen.value && pollTick % 2 == 0) {
-                            refreshGroupRoutesInternal(cfg, group.id, _leaderboardPeriod.value)
+                            refreshGroupRoutesInternal(cfg, currentGroup.id, _leaderboardPeriod.value)
                         }
                     }
                 }
@@ -656,15 +682,20 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val (start, end) = periodDateRange(period)
         if (entry.isMe) {
-            _memberRoutes.value = SupabaseSyncClient.collectRoutesForWindow(
-                deviceId = cfg.deviceId,
-                displayName = entry.displayName,
-                walks = repository.walks.value,
-                liveWalk = repository.liveWalk.value,
-                startDate = start,
-                endDate = end
-            )
-            _memberRoutesError.value = null
+            if (_selectedMemberEntry.value?.deviceId == entry.deviceId &&
+                _selectedGroup.value?.id == groupId &&
+                _leaderboardPeriod.value == period
+            ) {
+                _memberRoutes.value = SupabaseSyncClient.collectRoutesForWindow(
+                    deviceId = cfg.deviceId,
+                    displayName = entry.displayName,
+                    walks = repository.walks.value,
+                    liveWalk = repository.liveWalk.value,
+                    startDate = start,
+                    endDate = end
+                )
+                _memberRoutesError.value = null
+            }
             return
         }
         syncClient.fetchMemberRoutes(
@@ -674,14 +705,24 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
             startDate = start,
             endDate = end
         ).onSuccess { list ->
-            _memberRoutes.value = list
-            _memberRoutesError.value = null
+            if (_selectedMemberEntry.value?.deviceId == entry.deviceId &&
+                _selectedGroup.value?.id == groupId &&
+                _leaderboardPeriod.value == period
+            ) {
+                _memberRoutes.value = list
+                _memberRoutesError.value = null
+            }
         }.onFailure { err ->
-            val raw = err.message.orEmpty()
-            _memberRoutesError.value = if (raw.contains("404") || raw.contains("Could not find", ignoreCase = true)) {
-                "Shared route maps need the latest Supabase SQL schema update."
-            } else {
-                raw.ifBlank { "Could not load member routes" }
+            if (_selectedMemberEntry.value?.deviceId == entry.deviceId &&
+                _selectedGroup.value?.id == groupId &&
+                _leaderboardPeriod.value == period
+            ) {
+                val raw = err.message.orEmpty()
+                _memberRoutesError.value = if (raw.contains("404") || raw.contains("Could not find", ignoreCase = true)) {
+                    "Shared route maps need the latest Supabase SQL schema update."
+                } else {
+                    raw.ifBlank { "Could not load member routes" }
+                }
             }
         }
     }
@@ -698,23 +739,33 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
             startDate = start,
             endDate = end
         ).onSuccess { list ->
-            _groupRoutes.value = list
-            _memberRoutesError.value = null
+            if (_roomMapOpen.value &&
+                _selectedGroup.value?.id == groupId &&
+                _leaderboardPeriod.value == period
+            ) {
+                _groupRoutes.value = list
+                _memberRoutesError.value = null
+            }
         }.onFailure { err ->
-            val localOwn = SupabaseSyncClient.collectRoutesForWindow(
-                deviceId = cfg.deviceId,
-                displayName = cfg.athleteName.ifBlank { "You" },
-                walks = repository.walks.value,
-                liveWalk = repository.liveWalk.value,
-                startDate = start,
-                endDate = end
-            )
-            _groupRoutes.value = localOwn
-            val raw = err.message.orEmpty()
-            _memberRoutesError.value = if (raw.contains("404") || raw.contains("Could not find", ignoreCase = true)) {
-                "Friend route maps need the latest Supabase SQL schema update."
-            } else {
-                raw.ifBlank { "Could not load room routes" }
+            if (_roomMapOpen.value &&
+                _selectedGroup.value?.id == groupId &&
+                _leaderboardPeriod.value == period
+            ) {
+                val localOwn = SupabaseSyncClient.collectRoutesForWindow(
+                    deviceId = cfg.deviceId,
+                    displayName = cfg.athleteName.ifBlank { "You" },
+                    walks = repository.walks.value,
+                    liveWalk = repository.liveWalk.value,
+                    startDate = start,
+                    endDate = end
+                )
+                _groupRoutes.value = localOwn
+                val raw = err.message.orEmpty()
+                _memberRoutesError.value = if (raw.contains("404") || raw.contains("Could not find", ignoreCase = true)) {
+                    "Friend route maps need the latest Supabase SQL schema update."
+                } else {
+                    raw.ifBlank { "Could not load room routes" }
+                }
             }
         }
     }
