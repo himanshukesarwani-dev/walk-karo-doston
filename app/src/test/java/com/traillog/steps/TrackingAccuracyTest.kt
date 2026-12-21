@@ -4,6 +4,7 @@ import com.traillog.steps.data.AppUpdateManager
 import com.traillog.steps.data.DailyStepEntry
 import com.traillog.steps.data.LeaderboardEntry
 import com.traillog.steps.data.LiveWalkSnapshot
+import com.traillog.steps.data.PermissionReadiness
 import com.traillog.steps.data.ReleaseUpdateInfo
 import com.traillog.steps.data.RouteLapAnalyzer
 import com.traillog.steps.data.RoutePoint
@@ -17,6 +18,7 @@ import com.traillog.steps.sensor.AccelerometerStepDetector
 import com.traillog.steps.sensor.AutoWalkTracker
 import com.traillog.steps.sensor.HumanStepFilter
 import com.traillog.steps.ui.StepsViewModel
+import com.traillog.steps.ui.components.computeClampedMapBounds
 import java.time.LocalDate
 import kotlin.math.cos
 import kotlin.math.sin
@@ -1281,5 +1283,27 @@ class TrackingAccuracyTest {
         }
         committed += filter.filterCounterDelta(5, wallMs, hasStepDetector = true)
         assertEquals(10, committed)
+    }
+
+    @Test
+    fun systemGpsToggleRequiredForHandsFreeAndMapBoundsClampAllPhoneSizes() {
+        val gpsOff = PermissionReadiness(
+            hasActivityRecognition = true,
+            hasFineLocation = true,
+            hasBackgroundLocation = true,
+            hasNotifications = true,
+            isBatteryUnrestricted = true,
+            isSystemLocationEnabled = false
+        )
+        assertFalse(gpsOff.isFullyHandsFree)
+        assertTrue(gpsOff.copy(isSystemLocationEnabled = true).isFullyHandsFree)
+
+        val bounds = computeClampedMapBounds(
+            latitudes = listOf(25.3060, 25.3062),
+            longitudes = listOf(83.0100, 83.0102)
+        )
+        assertEquals(4, bounds.size)
+        assertTrue(bounds[0] - bounds[2] >= 0.0028 - 1e-6)
+        assertTrue(bounds[1] - bounds[3] >= 0.0028 - 1e-6)
     }
 }

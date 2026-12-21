@@ -1012,6 +1012,10 @@ private fun rememberManagedOsmMapView(interactive: Boolean): MapView {
             }
         }.apply {
             setTileSource(TileSourceFactory.MAPNIK)
+            setUseDataConnection(true)
+            setBackgroundColor(AndroidColor.TRANSPARENT)
+            overlayManager.tilesOverlay.loadingBackgroundColor = AndroidColor.TRANSPARENT
+            overlayManager.tilesOverlay.loadingLineColor = AndroidColor.TRANSPARENT
             isTilesScaledToDpi = true
             maxZoomLevel = 18.0
             minZoomLevel = 4.0
@@ -1029,6 +1033,9 @@ private fun rememberManagedOsmMapView(interactive: Boolean): MapView {
     }
 
     DisposableEffect(lifecycleOwner, mapView) {
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            mapView.onResume()
+        }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> mapView.onResume()
@@ -1045,32 +1052,76 @@ private fun rememberManagedOsmMapView(interactive: Boolean): MapView {
     return mapView
 }
 
+internal fun computeClampedMapBounds(
+    latitudes: List<Double>,
+    longitudes: List<Double>,
+    minSpanDeg: Double = 0.0028
+): DoubleArray {
+    val minLat = latitudes.minOrNull() ?: 0.0
+    val maxLat = latitudes.maxOrNull() ?: 0.0
+    val minLng = longitudes.minOrNull() ?: 0.0
+    val maxLng = longitudes.maxOrNull() ?: 0.0
+    val centerLat = (maxLat + minLat) / 2.0
+    val centerLng = (maxLng + minLng) / 2.0
+    val halfLat = max((maxLat - minLat) / 2.0, minSpanDeg / 2.0)
+    val halfLng = max((maxLng - minLng) / 2.0, minSpanDeg / 2.0)
+    return doubleArrayOf(
+        (centerLat + halfLat).coerceIn(-85.0, 85.0),
+        (centerLng + halfLng).coerceIn(-180.0, 180.0),
+        (centerLat - halfLat).coerceIn(-85.0, 85.0),
+        (centerLng - halfLng).coerceIn(-180.0, 180.0)
+    )
+}
+
 private fun fitMapViewToGeoPoints(
     view: MapView,
     geoPoints: List<GeoPoint>,
     interactive: Boolean
 ) {
     if (geoPoints.isEmpty()) return
-    val minSpan = 0.0028
-    val rawBox = BoundingBox.fromGeoPointsSafe(geoPoints)
-    val centerLat = (rawBox.latNorth + rawBox.latSouth) / 2.0
-    val centerLng = (rawBox.lonEast + rawBox.lonWest) / 2.0
-    val halfLat = max(rawBox.latitudeSpan / 2.0, minSpan / 2.0)
-    val halfLng = max(rawBox.longitudeSpanWithDateLine / 2.0, minSpan / 2.0)
-    val clampedBox = BoundingBox(
-        centerLat + halfLat,
-        centerLng + halfLng,
-        centerLat - halfLat,
-        centerLng - halfLng
+    val bounds = computeClampedMapBounds(
+        latitudes = geoPoints.map { it.latitude },
+        longitudes = geoPoints.map { it.longitude }
     )
-    view.post {
-        if (view.width > 0 && view.height > 0) {
-            val pad = if (interactive) 88 else 52
-            view.zoomToBoundingBox(clampedBox, false, pad, 18.0, null)
-        } else {
-            view.controller.setZoom(16.5)
-            view.controller.setCenter(geoPoints.first())
+    val clampedBox = BoundingBox(bounds[0], bounds[1], bounds[2], bounds[3])
+
+    fun applyZoom() {
+        val minDim = minOf(view.width, view.height)
+        if (minDim > 0) {
+            val pad = minOf(if (interactive) 72 else 36, (minDim / 5).coerceAtLeast(8))
+            val fitOk = runCatching {
+                view.zoomToBoundingBox(clampedBox, false, pad, 18.0, null)
+            }.isSuccess
+            if (!fitOk) {
+                view.controller.setZoom(16.5)
+                view.controller.setCenter(geoPoints.first())
+            }
         }
+    }
+
+    if (view.width > 0 && view.height > 0) {
+        view.post { applyZoom() }
+    } else {
+        view.addOnLayoutChangeListener(
+            object : android.view.View.OnLayoutChangeListener {
+                override fun onLayoutChange(
+                    v: android.view.View?,
+                    left: Int,
+                    top: Int,
+                    right: Int,
+                    bottom: Int,
+                    oldLeft: Int,
+                    oldTop: Int,
+                    oldRight: Int,
+                    oldBottom: Int
+                ) {
+                    if (view.width > 0 && view.height > 0) {
+                        view.removeOnLayoutChangeListener(this)
+                        view.post { applyZoom() }
+                    }
+                }
+            }
+        )
     }
 }
 
@@ -1097,6 +1148,9 @@ fun OsmRouteMapView(
         factory = { mapView },
         modifier = modifier,
         update = { view ->
+            view.setBackgroundColor(AndroidColor.TRANSPARENT)
+            view.overlayManager.tilesOverlay.loadingBackgroundColor = AndroidColor.TRANSPARENT
+            view.overlayManager.tilesOverlay.loadingLineColor = AndroidColor.TRANSPARENT
             view.overlayManager.tilesOverlay.setColorFilter(if (isDark) darkTileFilter else null)
             view.overlays.clear()
             val geoPoints = points.map { GeoPoint(it.lat, it.lng) }
@@ -1231,6 +1285,9 @@ fun OsmMultiRouteMapView(
         factory = { mapView },
         modifier = modifier,
         update = { view ->
+            view.setBackgroundColor(AndroidColor.TRANSPARENT)
+            view.overlayManager.tilesOverlay.loadingBackgroundColor = AndroidColor.TRANSPARENT
+            view.overlayManager.tilesOverlay.loadingLineColor = AndroidColor.TRANSPARENT
             view.overlayManager.tilesOverlay.setColorFilter(if (isDark) darkTileFilter else null)
             view.overlays.clear()
 

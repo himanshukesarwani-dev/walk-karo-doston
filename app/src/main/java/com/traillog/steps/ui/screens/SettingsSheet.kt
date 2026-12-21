@@ -356,6 +356,7 @@ fun TrackingHealthSheet(
     onRequestCorePermissions: () -> Unit,
     onRequestBackgroundLocation: () -> Unit,
     onRequestUnrestrictedBattery: () -> Unit,
+    onOpenLocationSettings: () -> Unit = {},
     onOpenOemAutostart: () -> Unit
 ) {
     ModalBottomSheet(
@@ -403,6 +404,14 @@ fun TrackingHealthSheet(
                 status = if (readiness.hasActivityRecognition && readiness.hasNotifications) "Allowed" else "Allow",
                 ok = readiness.hasActivityRecognition && readiness.hasNotifications,
                 onClick = if (readiness.hasActivityRecognition && readiness.hasNotifications) null else onRequestCorePermissions
+            )
+            HorizontalDivider(color = TrailPalette.RuleLine)
+
+            HealthCheckRow(
+                label = "Phone GPS Location",
+                status = if (readiness.isSystemLocationEnabled) "On" else "Turn On",
+                ok = readiness.isSystemLocationEnabled,
+                onClick = if (readiness.isSystemLocationEnabled) null else onOpenLocationSettings
             )
             HorizontalDivider(color = TrailPalette.RuleLine)
 

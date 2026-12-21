@@ -70,6 +70,7 @@ fun TodayScreen(
     onRequestCorePermissions: () -> Unit,
     onRequestBackgroundLocation: () -> Unit,
     onRequestUnrestrictedBattery: () -> Unit,
+    onOpenLocationSettings: () -> Unit = {},
     onOpenLiveWalk: () -> Unit,
     onOpenWalk: (WalkSession) -> Unit,
     modifier: Modifier = Modifier
@@ -119,6 +120,8 @@ fun TodayScreen(
                 "Enable Step & Location Tracking" to onRequestCorePermissions
             trackingStatus == TrackingStatus.ACTIVE && (!readiness.hasFineLocation || !readiness.hasNotifications) ->
                 "Enable Precise Location for Maps" to onRequestCorePermissions
+            trackingStatus == TrackingStatus.ACTIVE && !readiness.isSystemLocationEnabled ->
+                "Turn On Phone GPS Location" to onOpenLocationSettings
             trackingStatus == TrackingStatus.ACTIVE && !readiness.hasBackgroundLocation ->
                 "Allow Map Tracking in Pocket (All the time)" to onRequestBackgroundLocation
             trackingStatus == TrackingStatus.ACTIVE && !readiness.isBatteryUnrestricted ->
@@ -373,10 +376,13 @@ fun TodayScreen(
                 color = TrailPalette.StoneSurface,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                val emptyText = if (!readiness.hasFineLocation || !readiness.hasBackgroundLocation) {
-                    "Turn on Location 'All the time' using the button above so outdoor walks automatically draw maps even in your pocket."
-                } else {
-                    "No outdoor walks recorded yet today. Carry your phone on a walk and your route appears here automatically."
+                val emptyText = when {
+                    !readiness.isSystemLocationEnabled ->
+                        "Phone Location (GPS) is turned off. Turn it on using the button above so walks can draw maps."
+                    !readiness.hasFineLocation || !readiness.hasBackgroundLocation ->
+                        "Turn on Location 'All the time' using the button above so outdoor walks automatically draw maps even in your pocket."
+                    else ->
+                        "No outdoor walks recorded yet today. Carry your phone on a walk and your route appears here automatically."
                 }
                 Text(
                     text = emptyText,

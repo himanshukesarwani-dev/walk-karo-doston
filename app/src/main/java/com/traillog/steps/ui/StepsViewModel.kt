@@ -6,9 +6,11 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorManager
+import android.location.LocationManager
 import android.os.Build
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.traillog.steps.data.AppUpdateManager
@@ -901,6 +903,10 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
         }
         val powerManager = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
         val batteryOk = powerManager.isIgnoringBatteryOptimizations(ctx.packageName)
+        val locationManager = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val systemLocationOn = runCatching {
+            LocationManagerCompat.isLocationEnabled(locationManager)
+        }.getOrDefault(true)
         val sensorManager = ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
         val sensorLabel = when {
             sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) != null -> "Hardware pedometer"
@@ -916,6 +922,7 @@ class StepsViewModel(application: Application) : AndroidViewModel(application) {
             hasBackgroundLocation = hasBg,
             hasNotifications = hasNotif,
             isBatteryUnrestricted = batteryOk,
+            isSystemLocationEnabled = systemLocationOn,
             sensorModeLabel = sensorLabel,
             calibratedStrideMeters = strideMeters
         )

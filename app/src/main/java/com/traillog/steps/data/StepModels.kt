@@ -161,6 +161,7 @@ data class PermissionReadiness(
     val hasBackgroundLocation: Boolean,
     val hasNotifications: Boolean,
     val isBatteryUnrestricted: Boolean,
+    val isSystemLocationEnabled: Boolean = true,
     val sensorModeLabel: String = "Hardware pedometer",
     val calibratedStrideMeters: Double = StepMetricsCalculator.DEFAULT_STRIDE_METERS
 ) {
@@ -169,7 +170,8 @@ data class PermissionReadiness(
             hasFineLocation &&
             hasBackgroundLocation &&
             hasNotifications &&
-            isBatteryUnrestricted
+            isBatteryUnrestricted &&
+            isSystemLocationEnabled
 }
 
 object StepMetricsCalculator {

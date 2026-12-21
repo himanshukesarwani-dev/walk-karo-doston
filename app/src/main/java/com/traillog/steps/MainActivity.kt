@@ -379,6 +379,12 @@ private fun TrailLogRoot(
         }
     }
 
+    val onOpenLocationSettings: () -> Unit = {
+        val locIntent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+        runCatching { context.startActivity(locIntent) }
+        Unit
+    }
+
     val requestUnrestrictedBattery: () -> Unit = {
         val intent = Intent(
             Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
@@ -659,6 +665,7 @@ private fun TrailLogRoot(
                     onRequestCorePermissions = requestCorePermissions,
                     onRequestBackgroundLocation = requestBackgroundLocation,
                     onRequestUnrestrictedBattery = requestUnrestrictedBattery,
+                    onOpenLocationSettings = onOpenLocationSettings,
                     onOpenLiveWalk = { inspectingLiveWalk = true },
                     onOpenWalk = { walk -> selectedWalk = walk }
                 )
@@ -902,6 +909,7 @@ private fun TrailLogRoot(
             onRequestCorePermissions = requestCorePermissions,
             onRequestBackgroundLocation = requestBackgroundLocation,
             onRequestUnrestrictedBattery = requestUnrestrictedBattery,
+            onOpenLocationSettings = onOpenLocationSettings,
             onOpenOemAutostart = { openOemBackgroundSettings(context) }
         )
     }

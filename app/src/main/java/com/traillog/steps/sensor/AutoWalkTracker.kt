@@ -56,7 +56,9 @@ class AutoWalkTracker(
     private val activeWalkBreaks = mutableListOf<WalkBreak>()
     private var isRecording = false
     private var locationActive = false
+    private var gmsLocationActive = false
     private var usingFrameworkLocation = false
+    private var receivedFixSinceStart = false
     private var highSpeedStrikes = 0
     private var checkedParkResume = false
     private var justResumedFromBreak = false
@@ -72,6 +74,7 @@ class AutoWalkTracker(
 
         val cached = runCatching {
             locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                ?: locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
         }.getOrNull()
         if (cached != null && nowMs - cached.time <= 30_000L && (!cached.hasAccuracy() || cached.accuracy <= MAX_ACCURACY_M)) {
             if (!cached.hasSpeed() || cached.speed < RIDING_SUSPECT_SPEED_MPS) {
@@ -98,6 +101,12 @@ class AutoWalkTracker(
                         }
                     }
             }
+        }
+    }
+
+    private val locationWatchdogRunnable = Runnable {
+        if (isRecording && !receivedFixSinceStart) {
+            startFrameworkLocationUpdates()
         }
     }
 
@@ -317,6 +326,7 @@ class AutoWalkTracker(
     @SuppressLint("MissingPermission")
     private fun startLocationUpdates() {
         if (locationActive || !hasLocationPermission()) return
+        receivedFixSinceStart = false
         val gmsReady = runCatching {
             GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(appContext) == ConnectionResult.SUCCESS
         }.getOrDefault(false)
@@ -337,12 +347,14 @@ class AutoWalkTracker(
             fusedClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
                 .addOnFailureListener {
                     if (isRecording) {
-                        locationActive = false
+                        gmsLocationActive = false
                         startFrameworkLocationUpdates()
                     }
                 }
+            gmsLocationActive = true
             locationActive = true
-            usingFrameworkLocation = false
+            handler.removeCallbacks(locationWatchdogRunnable)
+            handler.postDelayed(locationWatchdogRunnable, GMS_GPS_WATCHDOG_MS)
         }.onFailure {
             startFrameworkLocationUpdates()
         }
@@ -373,22 +385,28 @@ class AutoWalkTracker(
     }
 
     private fun stopLocationUpdates() {
-        if (!locationActive) return
+        handler.removeCallbacks(locationWatchdogRunnable)
+        if (!locationActive && !gmsLocationActive && !usingFrameworkLocation) return
+        if (gmsLocationActive) {
+            runCatching {
+                fusedClient.removeLocationUpdates(locationCallback)
+            }
+            gmsLocationActive = false
+        }
         if (usingFrameworkLocation) {
             runCatching {
                 locationManager.removeUpdates(frameworkLocationListener)
             }
-        } else {
-            runCatching {
-                fusedClient.removeLocationUpdates(locationCallback)
-            }
+            usingFrameworkLocation = false
         }
         locationActive = false
-        usingFrameworkLocation = false
+        receivedFixSinceStart = false
     }
 
     private fun handleLocation(location: Location) {
         if (!isRecording) return
+        receivedFixSinceStart = true
+        handler.removeCallbacks(locationWatchdogRunnable)
         val nowMs = System.currentTimeMillis()
         if (repository.isInVehicle(nowMs)) {
             finishWalkIfActive()
@@ -600,6 +618,7 @@ class AutoWalkTracker(
         private const val GPS_MIN_INTERVAL_MS = 3_000L
         private const val GPS_MAX_BATCH_DELAY_MS = 6_000L
         private const val GPS_MIN_DISTANCE_M = 4f
+        private const val GMS_GPS_WATCHDOG_MS = 12_000L
         private const val MAX_ACCURACY_M = 28f
         private const val OPEN_SKY_POINT_ACCURACY_M = 9f
         private const val OPEN_SKY_MAX_MEDIAN_ACCURACY_M = 8.0f
