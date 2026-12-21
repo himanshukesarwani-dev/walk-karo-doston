@@ -63,6 +63,7 @@ class StepCounterService : Service(), SensorEventListener {
     private var imuRegistered = false
     private var detectorFlushCounter = 0
     private var lastVehicleProbeMs = 0L
+    private var vehicleSpeedStrikes = 0
     private var lastProbeWakeLockMs = 0L
     private var lastNotificationSteps = -1
     private var lastNotificationAtMs = 0L
@@ -560,11 +561,30 @@ class StepCounterService : Service(), SensorEventListener {
         // Only check vehicle speed if cadence is not high-frequency sprinting
         if (cadenceSps >= 2.3) return
         lastVehicleProbeMs = nowMs
+
+        fun evaluateSpeed(speedMps: Float) {
+            when {
+                speedMps > 5.2f -> {
+                    vehicleSpeedStrikes++
+                    if (vehicleSpeedStrikes >= 2) {
+                        markVehicleDetected(System.currentTimeMillis())
+                    }
+                }
+                speedMps > 2.8f -> {
+                    vehicleSpeedStrikes++
+                    if (vehicleSpeedStrikes >= 2) {
+                        markVehicleDetected(System.currentTimeMillis())
+                    }
+                }
+                else -> vehicleSpeedStrikes = 0
+            }
+        }
+
         val cached = runCatching {
             locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
         }.getOrNull()
-        if (cached != null && nowMs - cached.time <= 12_000L && cached.hasSpeed() && cached.speed > 2.5f) {
-            markVehicleDetected(nowMs)
+        if (cached != null && nowMs - cached.time <= 12_000L && cached.hasSpeed()) {
+            evaluateSpeed(cached.speed)
             return
         }
         val gmsReady = runCatching {
@@ -574,8 +594,8 @@ class StepCounterService : Service(), SensorEventListener {
             runCatching {
                 fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
                     val checkNow = System.currentTimeMillis()
-                    if (loc != null && checkNow - loc.time <= 12_000L && loc.hasSpeed() && loc.speed > 2.5f) {
-                        markVehicleDetected(checkNow)
+                    if (loc != null && checkNow - loc.time <= 12_000L && loc.hasSpeed()) {
+                        evaluateSpeed(loc.speed)
                     }
                 }
             }
@@ -583,7 +603,8 @@ class StepCounterService : Service(), SensorEventListener {
     }
 
     private fun markVehicleDetected(nowMs: Long) {
-        repository.setInVehicle(true, nowMs)
+        vehicleSpeedStrikes = 0
+        repository.setInVehicle(true, nowMs, confirmedVehicleTrip = false)
         stepFilter.resetAll()
         accelerometerFallback.reset()
         walkTracker.finishWalkIfActive()

@@ -77,11 +77,11 @@ class ActivityTransitionReceiver : BroadcastReceiver() {
         val stillConf = result.getActivityConfidence(DetectedActivity.STILL)
 
         when {
-            vehicleConf >= 55 && footConf < 35 -> {
+            vehicleConf >= 75 && footConf < 20 -> {
                 StepCounterService.notifyVehicleState(
                     context = context,
                     inVehicle = true,
-                    confirmedVehicleTrip = (vehicleConf >= 82 && footConf < 15)
+                    confirmedVehicleTrip = (vehicleConf >= 85 && footConf < 10)
                 )
             }
             footConf >= 65 && vehicleConf < 25 -> {

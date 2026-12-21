@@ -428,9 +428,12 @@ class AutoWalkTracker(
         val dopplerSpeed = if (hasDoppler) location.speed.toDouble() else 0.0
 
         // Speed + cadence vehicle detector:
-        // Fast runners (> 2.5 m/s) have high cadence (>= 1.2 steps/sec); riders/drivers do not.
+        // Require >= 2 consecutive fast fixes so a single GPS Doppler spike never splits a walk.
         if (hasDoppler && dopplerSpeed > INSTANT_VEHICLE_SPEED_MPS) {
-            cutOffVehicleWalk(ts, nowMs)
+            highSpeedStrikes++
+            if (highSpeedStrikes >= 2) {
+                cutOffVehicleWalk(ts, nowMs)
+            }
             return
         }
         if (hasDoppler && dopplerSpeed > RIDING_SUSPECT_SPEED_MPS && cadenceSps < MIN_RUNNING_CADENCE_SPS) {
@@ -626,7 +629,7 @@ class AutoWalkTracker(
         private const val OPEN_SKY_MIN_POINT_SPACING_M = 4.5
         private const val NOISE_ACCURACY_FACTOR = 0.65
         private const val RIDING_SUSPECT_SPEED_MPS = 2.5 // ~9.0 km/h unless high running cadence
-        private const val INSTANT_VEHICLE_SPEED_MPS = 4.2 // ~15.1 km/h immediate vehicle cutoff
+        private const val INSTANT_VEHICLE_SPEED_MPS = 5.5 // ~19.8 km/h immediate vehicle threshold (2-strike)
         private const val MIN_RUNNING_CADENCE_SPS = 1.2
         private const val MIN_SAVE_STEPS = 90
         private const val MIN_SAVE_POINTS = 5

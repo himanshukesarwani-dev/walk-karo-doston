@@ -1306,4 +1306,57 @@ class TrackingAccuracyTest {
         assertTrue(bounds[0] - bounds[2] >= 0.0028 - 1e-6)
         assertTrue(bounds[1] - bounds[3] >= 0.0028 - 1e-6)
     }
+
+    @Test
+    fun autoMergeSameLocationWalksCombinesSplitEveningParkWalkAndKeepsSeparateSessions() {
+        val part1 = WalkSession(
+            id = 18L,
+            date = "2026-12-19",
+            title = "Evening Walk",
+            startTimeMs = 1_797_691_576_780L,
+            endTimeMs = 1_797_692_081_128L,
+            steps = 460,
+            distanceMeters = 453.6,
+            points = listOf(
+                RoutePoint(25.42919, 81.85687, 1_797_691_579_975L, 5f),
+                RoutePoint(25.42910, 81.85662, 1_797_692_078_724L, 5f)
+            )
+        )
+        val part2 = WalkSession(
+            id = 19L,
+            date = "2026-12-19",
+            title = "Evening Walk",
+            startTimeMs = 1_797_692_087_620L,
+            endTimeMs = 1_797_695_014_566L,
+            steps = 1025,
+            distanceMeters = 1125.6,
+            points = listOf(
+                RoutePoint(25.42901, 81.85645, 1_797_692_084_000L, 5f),
+                RoutePoint(25.42938, 81.85727, 1_797_695_012_686L, 5f)
+            )
+        )
+        // Separate morning walk 12 hours earlier stays untouched
+        val morning = WalkSession(
+            id = 17L,
+            date = "2026-12-19",
+            title = "Morning Walk",
+            startTimeMs = 1_797_648_000_000L,
+            endTimeMs = 1_797_649_200_000L,
+            steps = 800,
+            distanceMeters = 600.0,
+            points = listOf(
+                RoutePoint(25.42915, 81.85680, 1_797_648_000_000L, 5f),
+                RoutePoint(25.42930, 81.85700, 1_797_649_200_000L, 5f)
+            )
+        )
+
+        val groups = StepRepository.findSameParkMergeGroups(listOf(part2, part1, morning))
+        assertEquals(1, groups.size)
+        assertEquals(listOf(18L, 19L), groups.first().map { it.id })
+
+        val merged = StepRepository.mergeWalkSessions(groups.first())!!
+        assertEquals(1485, merged.steps)
+        assertEquals(1579.2, merged.distanceMeters, 0.01)
+        assertEquals(4, merged.points.size)
+    }
 }

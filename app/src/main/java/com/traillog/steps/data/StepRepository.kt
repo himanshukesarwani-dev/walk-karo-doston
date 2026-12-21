@@ -65,7 +65,27 @@ class StepRepository private constructor(context: Context) {
     private var lastVehicleConfirmedMs: Long = 0L
 
     init {
+        autoMergeExistingSameParkWalks()
         refresh()
+    }
+
+    private fun autoMergeExistingSameParkWalks() {
+        var changed = false
+        synchronized(lock) {
+            val all = db.getAllWalkSessions()
+            val groupsToMerge = findSameParkMergeGroups(all)
+            for (group in groupsToMerge) {
+                val merged = mergeWalkSessions(group) ?: continue
+                db.updateWalkSession(merged)
+                group.filter { it.id != merged.id }.forEach { redundant ->
+                    db.deleteWalkSession(redundant.id)
+                }
+                changed = true
+            }
+        }
+        if (changed) {
+            scheduleRealtimePush(includeRoutes = true)
+        }
     }
 
     fun refresh() {
@@ -342,8 +362,8 @@ class StepRepository private constructor(context: Context) {
                             candidateLng = session.points.last().lng
                         )
                     )
-                if (shouldAutoMerge && previousSameDay != null) {
-                    val merged = mergeWalkSessions(listOf(previousSameDay, session))
+                if (shouldAutoMerge) {
+                    val merged = mergeWalkSessions(listOf(previousSameDay!!, session))
                     if (merged != null) {
                         db.updateWalkSession(merged)
                     } else {
@@ -790,6 +810,49 @@ class StepRepository private constructor(context: Context) {
                 points = combinedPoints,
                 breaks = combinedBreaks
             )
+        }
+
+        internal fun findSameParkMergeGroups(walks: List<WalkSession>): List<List<WalkSession>> {
+            val out = mutableListOf<List<WalkSession>>()
+            val byDate = walks.groupBy { it.date }
+            for ((date, dayWalks) in byDate) {
+                if (dayWalks.size < 2) continue
+                val ordered = dayWalks.sortedBy { it.startTimeMs }
+                var currentCluster = mutableListOf(ordered.first())
+                var clusterTail = ordered.first()
+                for (i in 1 until ordered.size) {
+                    val next = ordered[i]
+                    val matchesCluster = next.points.isNotEmpty() && (
+                        com.traillog.steps.sensor.AutoWalkTracker.isSameParkContinuation(
+                            previous = clusterTail,
+                            candidateDate = date,
+                            candidateStartMs = next.startTimeMs,
+                            candidateLat = next.points.first().lat,
+                            candidateLng = next.points.first().lng
+                        ) || com.traillog.steps.sensor.AutoWalkTracker.isSameParkContinuation(
+                            previous = clusterTail,
+                            candidateDate = date,
+                            candidateStartMs = next.startTimeMs,
+                            candidateLat = next.points.last().lat,
+                            candidateLng = next.points.last().lng
+                        )
+                    )
+                    if (matchesCluster) {
+                        currentCluster.add(next)
+                        clusterTail = mergeWalkSessions(currentCluster) ?: next
+                    } else {
+                        if (currentCluster.size >= 2) {
+                            out.add(currentCluster)
+                        }
+                        currentCluster = mutableListOf(next)
+                        clusterTail = next
+                    }
+                }
+                if (currentCluster.size >= 2) {
+                    out.add(currentCluster)
+                }
+            }
+            return out
         }
 
         @Volatile
