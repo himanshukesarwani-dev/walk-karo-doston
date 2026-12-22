@@ -65,6 +65,7 @@ class AutoWalkTracker(
     private var prewarmAnchorLocation: Location? = null
     private var prewarmAnchorTimeMs: Long = 0L
     private var lastPrewarmAttemptMs: Long = 0L
+    private var pendingGapLocation: Location? = null
 
     @SuppressLint("MissingPermission")
     fun prewarmStartAnchor(nowMs: Long = System.currentTimeMillis()) {
@@ -172,7 +173,13 @@ class AutoWalkTracker(
             while (recentBursts.isNotEmpty() && nowMs - recentBursts.first().first > CADENCE_WINDOW_MS) {
                 recentBursts.removeFirst()
             }
-            publishLiveState()
+            val deferredFix = pendingGapLocation
+            pendingGapLocation = null
+            if (deferredFix != null) {
+                handleLocation(deferredFix)
+            } else {
+                publishLiveState()
+            }
             return
         }
 
@@ -269,6 +276,7 @@ class AutoWalkTracker(
         walkPoints.clear()
         activeWalkBreaks.clear()
         recentBursts.clear()
+        pendingGapLocation = null
         repository.updateLiveWalk(LiveWalkSnapshot())
         if (sessionToSave != null) {
             repository.saveWalkSession(sessionToSave)
@@ -293,6 +301,7 @@ class AutoWalkTracker(
         walkSteps = initialSteps
         stepsAtLastPoint = initialSteps
         walkDistanceMeters = 0.0
+        pendingGapLocation = null
         walkPoints.clear()
         activeWalkBreaks.clear()
 
@@ -442,8 +451,16 @@ class AutoWalkTracker(
         // Discard stale cached fixes from before the walk began (prevents cross-block jump lines)
         if (ts < walkStartTimeMs - STALE_PREWALK_TOLERANCE_MS) return
 
-        // Stop appending points if the user hasn't taken steps recently
-        if (nowMs - lastStepTimeMs > MAX_STEP_GAP_FOR_POINT_MS) return
+        // Hold the latest accurate outdoor fix if steps are temporarily batched by the OEM,
+        // and discard if still stationary when steps stop arriving.
+        if (nowMs - lastStepTimeMs > MAX_STEP_GAP_FOR_POINT_MS) {
+            val acc = if (location.hasAccuracy()) location.accuracy else 99f
+            if (acc <= MAX_ACCURACY_M) {
+                pendingGapLocation = Location(location)
+            }
+            return
+        }
+        pendingGapLocation = null
 
         val accuracy = if (location.hasAccuracy()) location.accuracy else 99f
         if (accuracy > MAX_ACCURACY_M) return
@@ -643,8 +660,8 @@ class AutoWalkTracker(
         private const val BURST_START_STEPS = 6
         private const val ACTIVITY_MIN_STEPS_TO_START = 4
         private const val CADENCE_WINDOW_MS = 12_000L
-        private const val IDLE_TIMEOUT_MS = 180_000L
-        private const val STILL_EXIT_GRACE_MS = 90_000L
+        private const val IDLE_TIMEOUT_MS = 210_000L
+        private const val STILL_EXIT_GRACE_MS = 150_000L
         private const val IDLE_CHECK_INTERVAL_MS = 10_000L
         private const val MAX_STEP_GAP_FOR_POINT_MS = 20_000L
         private const val STALE_PREWALK_TOLERANCE_MS = 5_000L

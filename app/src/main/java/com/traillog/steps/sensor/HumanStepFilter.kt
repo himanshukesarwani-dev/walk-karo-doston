@@ -253,6 +253,9 @@ class HumanStepFilter {
         sensorTimestampMs: Long,
         nowMs: Long = System.currentTimeMillis()
     ) {
+        if (lastImuWallMs > 0L && nowMs - lastImuWallMs > MAX_IMU_WALL_STALENESS_MS) {
+            imuAnalyzer.reset()
+        }
         lastImuSensorTsMs = sensorTimestampMs
         lastImuWallMs = nowMs
         imuAnalyzer.onSample(ax, ay, az, isLinear, sensorTimestampMs)
@@ -482,6 +485,36 @@ class HumanStepFilter {
             return release
         }
         return 0
+    }
+
+    /**
+     * Releases buffered hardware steps once live IMU proves rhythmic walking, preventing batched
+     * OEM counter updates from timing out after a brief pause or cooldown lock.
+     */
+    fun confirmPendingWithImu(nowMs: Long = System.currentTimeMillis()): Int {
+        if (pendingCounterSteps < MIN_IMU_FALLBACK_BATCH || pendingStartMs <= 0L) return 0
+        if (nowMs - pendingStartMs > PENDING_EXPIRY_MS) {
+            pendingCounterSteps = 0
+            pendingStartMs = 0L
+            return 0
+        }
+        if (!isImuFresh(nowMs) || isPhysicallyStill(nowMs) || isMotionChatterActive(nowMs)) {
+            return 0
+        }
+        if (!imuAnalyzer.isImuCadenceWalking(lastImuSensorTsMs)) {
+            return 0
+        }
+
+        stillnessConfirmedAtMs = 0L
+        gaitVerified = true
+        lastVerifiedStepMs = nowMs
+        streakStartWallMs = pendingStartMs
+        // Hardware batch accumulated before IMU woke up: release full plausible batch once walking cadence is proven.
+        val release = pendingCounterSteps.coerceAtMost(MAX_PLAUSIBLE_WAKE_BATCH_STEPS)
+        pendingCounterSteps = 0
+        pendingStartMs = 0L
+        committedInStreak = release
+        return release
     }
 
     private fun clampInitialBurst(steps: Int, nowMs: Long = lastImuWallMs): Int {

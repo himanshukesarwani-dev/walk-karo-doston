@@ -1472,4 +1472,35 @@ class TrackingAccuracyTest {
         val merged = StepRepository.mergeWalkSessions(listOf(w2, w1))!!
         assertEquals(listOf(1_000L, 5_000L, 9_000L), merged.points.map { it.timestampMs })
     }
+
+    @Test
+    fun confirmPendingWithImuUnlocksPocketBatchWhenWalkingResumesAfterStillness() {
+        val filter = HumanStepFilter()
+        var uptimeMs = 400_000L
+        var wallMs = 1_798_500_000_000L
+
+        // Confirm stillness first (brief pause)
+        repeat(56) {
+            uptimeMs += 25L
+            wallMs += 25L
+            filter.onImuSample(0.01f, 0.02f, -0.01f, isLinear = true, sensorTimestampMs = uptimeMs, nowMs = wallMs)
+        }
+        assertTrue(filter.isPhysicallyStill())
+        filter.markStillnessConfirmed(wallMs)
+
+        // Next pocket hardware batch arrives before SignificantMotion re-fires
+        wallMs += 5_000L
+        uptimeMs += 5_000L
+        assertEquals(0, filter.filterCounterDelta(16, wallMs, hasStepDetector = true))
+        assertEquals(0, filter.confirmPendingWithImu(wallMs))
+
+        // Live IMU now captures real ~2Hz walking oscillation -> immediately releases the 16 steps
+        for (i in 0 until 72) {
+            uptimeMs += 25L
+            wallMs += 25L
+            val wave = (2.2 * sin((i % 20) / 20.0 * Math.PI)).toFloat()
+            filter.onImuSample(0.15f, wave, 0.1f, isLinear = true, sensorTimestampMs = uptimeMs, nowMs = wallMs)
+        }
+        assertEquals(16, filter.confirmPendingWithImu(wallMs))
+    }
 }

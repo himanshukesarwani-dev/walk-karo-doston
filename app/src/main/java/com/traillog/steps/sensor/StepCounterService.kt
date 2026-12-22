@@ -53,6 +53,7 @@ class StepCounterService : Service(), SensorEventListener {
     private val accelerometerFallback = AccelerometerStepDetector(stepFilter)
     private var stepCounterSensor: Sensor? = null
     private var stepDetectorSensor: Sensor? = null
+    private var hasWakeStepDetector = false
     private var linearAccelSensor: Sensor? = null
     private var accelerometerSensor: Sensor? = null
     private var significantMotionSensor: Sensor? = null
@@ -79,6 +80,7 @@ class StepCounterService : Service(), SensorEventListener {
         }
         unregisterImuVerification()
         stepFilter.onMotionStopped()
+        armSignificantMotion()
     }
     private val dayRolloverReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -120,11 +122,13 @@ class StepCounterService : Service(), SensorEventListener {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        // Only use wake-up TYPE_STEP_DETECTOR when available; keep TYPE_STEP_COUNTER non-wake-up
-        // to avoid waking the CPU on isolated desk/pocket shifts.
-        stepDetectorSensor = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR, true)
+        // Prefer wake-up TYPE_STEP_DETECTOR when available; if this phone lacks wake-up
+        // step detector hardware, promote wake-up TYPE_STEP_COUNTER so screen-off walks count.
+        val wakeStepDetector = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR, true)
+        hasWakeStepDetector = wakeStepDetector != null
+        stepDetectorSensor = wakeStepDetector
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
-        stepCounterSensor = if (stepDetectorSensor == null) {
+        stepCounterSensor = if (!hasWakeStepDetector) {
             sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER, true)
                 ?: sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
         } else {
@@ -279,7 +283,7 @@ class StepCounterService : Service(), SensorEventListener {
     private fun registerStepSensors() {
         if (sensorsRegistered) return
         var anyRegistered = false
-        val counterBatchUs = if (stepDetectorSensor != null) 1_500_000 else 0
+        val counterBatchUs = if (hasWakeStepDetector) 1_500_000 else 0
         stepCounterSensor?.let { sensor ->
             if (sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL, counterBatchUs)) {
                 anyRegistered = true
@@ -465,6 +469,9 @@ class StepCounterService : Service(), SensorEventListener {
                 val nowMs = System.currentTimeMillis()
                 val rawDelta = repository.consumeRawHardwareDelta(totalSinceBoot)
                 if (rawDelta > 0) {
+                    if (rawDelta >= 3 && !repository.isInVehicle(nowMs)) {
+                        acquireProbeWakeLock(4_500L)
+                    }
                     activateImuVerification()
                 }
                 if (repository.isInVehicle(nowMs)) {
@@ -545,6 +552,14 @@ class StepCounterService : Service(), SensorEventListener {
                     sensorTimestampMs = sampleTsMs,
                     nowMs = nowMs
                 )
+                if (!repository.isInVehicle(nowMs)) {
+                    val unlocked = stepFilter.confirmPendingWithImu(nowMs)
+                    if (unlocked > 0) {
+                        repository.commitVerifiedSteps(unlocked)
+                        walkTracker.onStepDelta(unlocked, nowMs)
+                        updateNotification(currentTodaySteps())
+                    }
+                }
             }
             Sensor.TYPE_ACCELEROMETER -> {
                 if (event.values.size < 3) return
@@ -560,6 +575,14 @@ class StepCounterService : Service(), SensorEventListener {
                             sensorTimestampMs = sampleTsMs,
                             nowMs = nowMs
                         )
+                        if (!repository.isInVehicle(nowMs)) {
+                            val unlocked = stepFilter.confirmPendingWithImu(nowMs)
+                            if (unlocked > 0) {
+                                repository.commitVerifiedSteps(unlocked)
+                                walkTracker.onStepDelta(unlocked, nowMs)
+                                updateNotification(currentTodaySteps())
+                            }
+                        }
                     }
                     return
                 }
